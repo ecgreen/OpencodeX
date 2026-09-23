@@ -6,8 +6,9 @@ import type { Config } from "../../../src/config/config"
 
 import type { MessageV2 } from "../../../src/session/message-v2"
 import { MessageID, PartID } from "../../../src/session/schema"
+import { DELEGATION_RECORD_VERSION } from "../../../src/session/delegation-outcome"
 import { call, callAuthProbe } from "./backend"
-import { original } from "./environment"
+import { original, resetExerciseDatabase } from "./environment"
 import { runtime } from "./runtime"
 import type { ActiveScenario, Options, ProjectOptions, Result, Scenario, ScenarioContext, SeededContext } from "./types"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -16,25 +17,32 @@ export function runScenario(options: Options) {
   return (scenario: Scenario) => {
     if (scenario.kind === "todo") return Effect.succeed({ status: "skip", scenario } as Result)
     return runActive(options, scenario).pipe(
+      Effect.scoped,
+      Effect.ensuring(scenario.reset ? resetState : Effect.void),
       Effect.timeoutOrElse({
         duration: options.scenarioTimeout,
         orElse: () => Effect.die(new Error(`scenario timed out after ${Duration.format(options.scenarioTimeout)}`)),
       }),
       Effect.as({ status: "pass", scenario } as Result),
       Effect.catchCause((cause) => Effect.succeed({ status: "fail" as const, scenario, message: Cause.pretty(cause) })),
-      Effect.scoped,
     )
   }
 }
 
 function runActive(options: Options, scenario: ActiveScenario) {
-  if (options.mode === "auth") return withContext(options, scenario, "auth", (ctx) => runAuth(scenario, ctx), false)
+  if (options.mode === "auth")
+    return withContext(options, scenario, "auth", (ctx) => runAuth(scenario, ctx), scenario.authParity)
 
   return withContext(options, scenario, "shared", (ctx) =>
     Effect.gen(function* () {
       yield* trace(options, scenario, "request start")
       const result = yield* call(scenario, ctx)
       yield* trace(options, scenario, `response ${result.status}`)
+      if (scenario.authParity) {
+        const authenticated = yield* call(scenario, ctx, { auth: { password: "secret" } })
+        if (authenticated.status !== result.status || authenticated.text !== result.text)
+          return yield* Effect.die(new Error("authenticated response differs from Effect response"))
+      }
       yield* trace(options, scenario, "expect start")
       yield* scenario.expect(ctx, ctx.state, result)
       yield* trace(options, scenario, "expect done")
@@ -44,11 +52,13 @@ function runActive(options: Options, scenario: ActiveScenario) {
 
 function runAuth(scenario: ActiveScenario, ctx: SeededContext<unknown>) {
   return Effect.gen(function* () {
-    const result = yield* callAuthProbe(scenario, ctx.headers(), "missing")
+    const result = yield* callAuthProbe(scenario, ctx, "missing")
     if (scenario.auth === "protected") {
       if (result.status !== 401) throw new Error(`auth expected 401, got ${result.status}`)
-      const authed = yield* callAuthProbe(scenario, ctx.headers(), "valid")
+      const authed = yield* callAuthProbe(scenario, ctx, "valid")
       if (authed.status === 401) throw new Error("auth rejected valid credentials")
+      if (scenario.authParity)
+        yield* scenario.expect(ctx, ctx.state, yield* call(scenario, ctx, { auth: { password: "secret" } }))
       return
     }
 
@@ -89,7 +99,8 @@ function withContext<A, E>(
         yield* trace(options, scenario, `${label} runtime start`)
         const modules = yield* Effect.promise(() => runtime())
         const scope = yield* Scope.Scope
-        const app = yield* Layer.buildWithMemoMap(modules.AppLayer, modules.memoMap, scope)
+        const memoMap = modules.memoMap()
+        const app = yield* Layer.buildWithMemoMap(modules.AppLayer, memoMap, scope)
         yield* trace(options, scenario, `${label} runtime done`)
         const path = context.dir?.path
         const instance = path
@@ -123,6 +134,8 @@ function withContext<A, E>(
           return context.llm
         }
         const base: ScenarioContext = {
+          memoMap,
+          apps: {},
           directory: context.dir?.path,
           headers: (extra) => ({
             ...(context.dir?.path ? { "x-opencode-directory": context.dir.path } : {}),
@@ -182,7 +195,118 @@ function withContext<A, E>(
           llmText: (value) => Effect.suspend(() => llm().text(value)),
           llmWait: (count) => Effect.suspend(() => llm().wait(count)),
           tuiRequest: (request) => Effect.sync(() => modules.Tui.submitTuiRequest(request)),
+          retryChild: (input) =>
+            Effect.gen(function* () {
+              const parent = yield* run(modules.Session.Service.use((svc) => svc.create({ title: "retry parent" })))
+              const child = yield* run(
+                modules.Session.Service.use((svc) => svc.create({ title: "retry child", parentID: parent.id })),
+              )
+              yield* run(
+                modules.Session.Service.use((svc) =>
+                  Effect.gen(function* () {
+                    yield* svc.setMetadata({
+                      sessionID: child.id,
+                      metadata: { opencodex: { swarmID: "missing", swarmRole: "missing" } },
+                    })
+                    yield* svc.stampDelegation({
+                      sessionID: child.id,
+                      record: {
+                        version: DELEGATION_RECORD_VERSION,
+                        runID: "run_httpapi_retry",
+                        parentSessionID: parent.id,
+                        ...(input?.background
+                          ? {
+                              mode: "background" as const,
+                              background: true as const,
+                              ownerID: "httpapi-exercise:owner",
+                              role: "Researcher",
+                              title: "Inspect status",
+                            }
+                          : {}),
+                        attempt: 1,
+                        startedAt: Date.now(),
+                        ...(input?.settled
+                          ? {
+                              phase: "settled" as const,
+                              outcome: "completed" as const,
+                              completedAt: Date.now(),
+                              deliveryOutcome: input.settled,
+                            }
+                          : { phase: "running" as const }),
+                      },
+                    })
+                  }),
+                ),
+              )
+              if (input?.blocked)
+                yield* run(
+                  modules.SessionStatus.Service.use((svc) =>
+                    svc.set(parent.id, {
+                      type: "blocked",
+                      childSessionID: child.id,
+                      attemptedModels: [],
+                      error: "provider failed",
+                    }),
+                  ),
+                )
+              const user = yield* run(
+                modules.Session.Service.use((svc) =>
+                  Effect.gen(function* () {
+                    const info: SessionLegacy.User = {
+                      id: MessageID.ascending(),
+                      sessionID: child.id,
+                      role: "user",
+                      time: { created: Date.now() },
+                      agent: "build",
+                      model: { providerID: ProviderV2.ID.opencode, modelID: ProviderV2.ModelID.make("test") },
+                    }
+                    yield* svc.updateMessage(info)
+                    yield* svc.updatePart({
+                      id: PartID.ascending(),
+                      sessionID: child.id,
+                      messageID: info.id,
+                      type: "text",
+                      text: "hello",
+                    })
+                    return info
+                  }),
+                ),
+              )
+              if (input?.partialOutput)
+                yield* run(
+                  modules.Session.Service.use((svc) =>
+                    Effect.gen(function* () {
+                      const assistant: SessionLegacy.Assistant = {
+                        id: MessageID.ascending(),
+                        sessionID: child.id,
+                        role: "assistant",
+                        parentID: user.id,
+                        time: { created: Date.now() },
+                        agent: "build",
+                        providerID: ProviderV2.ID.opencode,
+                        modelID: ProviderV2.ModelID.make("test"),
+                        mode: "build",
+                        path: { cwd: "/tmp", root: "/tmp" },
+                        cost: 0,
+                        tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+                      }
+                      yield* svc.updateMessage(assistant)
+                      yield* svc.updatePart({
+                        id: PartID.ascending(),
+                        sessionID: child.id,
+                        messageID: assistant.id,
+                        type: "text",
+                        text: "partial",
+                      })
+                    }),
+                  ),
+                )
+              return { parent, child }
+            }),
         }
+        yield* Effect.addFinalizer(() =>
+          Effect.forEach(Object.values(base.apps), (app) => Effect.promise(() => app.dispose()).pipe(Effect.ignore)),
+        )
         yield* trace(options, scenario, `${label} seed start`)
         const state = seed ? yield* scenario.seed(base) : undefined
         yield* trace(options, scenario, `${label} seed done`)
@@ -192,7 +316,6 @@ function withContext<A, E>(
         return result
       }).pipe(Effect.ensuring(context.llm ? context.llm.reset : Effect.void)),
     ),
-    Effect.ensuring(scenario.reset ? resetState : Effect.void),
   )
 }
 
@@ -256,10 +379,8 @@ function fakeLlmConfig(url: string): Partial<Config.Info> {
 }
 
 const resetState = Effect.promise(async () => {
-  const modules = await runtime()
   Flag.OPENCODE_SERVER_PASSWORD = original.OPENCODE_SERVER_PASSWORD
   Flag.OPENCODE_SERVER_USERNAME = original.OPENCODE_SERVER_USERNAME
-  await modules.disposeAllInstances()
-  await modules.resetDatabase()
+  await Effect.runPromise(resetExerciseDatabase)
   await Bun.sleep(25)
 })

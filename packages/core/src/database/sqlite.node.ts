@@ -5,6 +5,7 @@ import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { identity } from "effect/Function"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
@@ -14,6 +15,7 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
+import { type ConnectionName, executed, now, opened, queued } from "./telemetry"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
 
@@ -44,7 +46,7 @@ interface SqliteConnection extends Connection {
   readonly loadExtension: (path: string) => Effect.Effect<void, SqlError>
 }
 
-const make = (options: Config) =>
+const make = (options: Config, name: ConnectionName) =>
   Effect.gen(function* () {
     const native = (yield* Sqlite.Native) as DatabaseSync
 
@@ -58,7 +60,9 @@ const make = (options: Config) =>
         const statement = native.prepare(query)
         statement.setReadBigInts(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed(statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>)
+          const started = now(fiber)
+          const rows = statement.all(...(params as SQLInputValue[])) as Array<Record<string, unknown>>
+          return Effect.as(executed(name, fiber, started, query), rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -74,9 +78,9 @@ const make = (options: Config) =>
         statement.setReadBigInts(Context.get(fiber.context, Client.SafeIntegers))
         statement.setReturnArrays(true)
         try {
-          return Effect.succeed(
-            statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>,
-          )
+          const started = now(fiber)
+          const rows = statement.all(...(params as SQLInputValue[])) as unknown as ReadonlyArray<ReadonlyArray<unknown>>
+          return Effect.as(executed(name, fiber, started, query), rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -113,12 +117,28 @@ const make = (options: Config) =>
     })
 
     const semaphore = yield* Semaphore.make(1)
-    const acquirer = semaphore.withPermits(1)(Effect.succeed(connection))
+    // Mirrors sqlite.bun.ts: the same two measures, so a run on either
+    // backend reports `db_write_queue_slow` / `db_read_slow` alike.
+    const acquirer = Effect.withFiber<SqliteConnection>((fiber) => {
+      const requested = now(fiber)
+      return semaphore.withPermits(1)(
+        Effect.as(
+          Effect.suspend(() => queued(name, "statement", fiber, requested)),
+          connection,
+        ),
+      )
+    })
     const transactionAcquirer = Effect.uninterruptibleMask((restore) => {
       const fiber = Fiber.getCurrent()!
       const scope = Context.getUnsafe(fiber.context, Scope.Scope)
+      const requested = now(fiber)
       return Effect.as(
-        Effect.tap(restore(semaphore.take(1)), () => Scope.addFinalizer(scope, semaphore.release(1))),
+        Effect.tap(restore(semaphore.take(1)), () =>
+          Effect.andThen(
+            Scope.addFinalizer(scope, semaphore.release(1)),
+            queued(name, "transaction", fiber, requested),
+          ),
+        ),
         connection,
       )
     })
@@ -155,13 +175,13 @@ const nativeLayer = (config: Config) =>
         enableForeignKeyConstraints: true,
         open: true,
       })
-      yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      yield* opened("writer", config.filename, () => native.close())
       if (config.disableWAL !== true && config.readonly !== true) native.exec("PRAGMA journal_mode = WAL;")
       return native
     }),
   )
 
-const sqliteLayer = (config: Config) => Layer.effect(Client.SqlClient, make(config))
+const sqliteLayer = (config: Config) => Layer.effect(Client.SqlClient, make(config, "db"))
 
 const drizzleLayer = Layer.effect(
   Sqlite.Drizzle,
@@ -170,8 +190,21 @@ const drizzleLayer = Layer.effect(
   }),
 )
 
-export const layer = (config: Config) =>
-  Layer.merge(
-    nativeLayer(config),
-    Layer.merge(sqliteLayer(config), drizzleLayer).pipe(Layer.provide(nativeLayer(config))),
+/**
+ * The node backend is not on a shipped path (the daemon and CLI bundle run on
+ * Bun; the GUI never imports core), so it does not open a second connection:
+ * `Database.read` aliases `db` here. Mirror sqlite.bun.ts `readLayer` if that
+ * ever changes.
+ */
+const readLayer = Layer.succeed(Sqlite.Read, { open: Effect.succeed(Option.none()) })
+
+// One `nativeLayer` identity, as in sqlite.bun.ts: a second call would open a
+// second handle (OpencodeX-fs2.5).
+export const layer = (config: Config) => {
+  const native = nativeLayer(config)
+  return Layer.mergeAll(
+    native,
+    Layer.merge(sqliteLayer(config), drizzleLayer).pipe(Layer.provide(native)),
+    readLayer,
   ).pipe(Layer.provide(Reactivity.layer))
+}

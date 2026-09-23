@@ -9,7 +9,7 @@ import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { InstanceRef, WorkspaceRef } from "@/effect/instance-ref"
 import { and, asc, desc, eq, gt, inArray, lt, lte, max, or } from "drizzle-orm"
-import { Duration, Effect, Option, Schedule, Schema, Semaphore } from "effect"
+import { Clock, Duration, Effect, Option, Schedule, Schema, Semaphore } from "effect"
 import {
   aggregateID,
   currentStateScope,
@@ -33,6 +33,28 @@ const RETENTION_MS = 7 * 24 * 60 * 60 * 1_000
 const RETENTION_EVENTS = 100_000
 const MAINTENANCE_INTERVAL_MS = 60_000
 const MAINTENANCE_BATCH_SIZE = 5_000
+/**
+ * Matches `BARRIER_SLOW_MS` in packages/core/src/event.ts so a slow pass emits
+ * alongside the `event_barrier_slow_hold` line that reports the same window.
+ */
+const MAINTENANCE_SLOW_MS = 5_000
+/**
+ * Ceiling on how long one retention pass may pin the process-wide event barrier.
+ * The pass takes the barrier and then queues for the process's single SQLite
+ * connection, so an unrelated multi-second holder of that connection is charged
+ * to the barrier and delays every post-turn write behind it. Its own SQL is a
+ * bounded batch measured in milliseconds, so anything past this budget is
+ * somebody else's connection hold and is not worth blocking the process for.
+ */
+const MAINTENANCE_BUDGET_MS = 2_000
+/**
+ * Consecutive skipped passes before the log escalates. A single skip is healthy
+ * back-pressure — the pass is idempotent and the next one converges. A streak
+ * means retention is never running, so the journal grows unbounded. At the
+ * default 60s interval this fires after ~5 minutes of starvation, long enough to
+ * ride out any single burst of connection contention.
+ */
+const MAINTENANCE_SKIP_STREAK = 5
 const MAX_REPLAY_EVENTS = 512
 const DRAIN_EVENTS = 1_024
 const MAX_CURSOR_LENGTH = 4_096
@@ -51,6 +73,14 @@ export type StateLogOptions = {
   maintenanceBatchSize?: number
   maxReplayEvents?: number
   drainEvents?: number
+  maintenanceSlowMs?: number
+  maintenanceBudgetMs?: number
+  maintenanceSkipStreak?: number
+  /**
+   * Connection for the revision and position lookups the state reader brackets
+   * its payload reads with (`Database.Interface.read`). Defaults to `db`.
+   */
+  read?: Database.Interface["read"]
 }
 
 export interface StateLog {
@@ -81,7 +111,11 @@ export const makeStateLog = Effect.fn("OpencodeXState.makeLog")(function* (
     maintenanceBatchSize: Math.max(1, options?.maintenanceBatchSize ?? MAINTENANCE_BATCH_SIZE),
     maxReplayEvents: Math.max(1, options?.maxReplayEvents ?? MAX_REPLAY_EVENTS),
     drainEvents: Math.max(1, options?.drainEvents ?? DRAIN_EVENTS),
+    maintenanceSlowMs: Math.max(0, options?.maintenanceSlowMs ?? MAINTENANCE_SLOW_MS),
+    maintenanceBudgetMs: Math.max(1, options?.maintenanceBudgetMs ?? MAINTENANCE_BUDGET_MS),
+    maintenanceSkipStreak: Math.max(1, options?.maintenanceSkipStreak ?? MAINTENANCE_SKIP_STREAK),
   }
+  const read = options?.read ?? db
   const listeners = new Array<{
     scope: OpencodeXStateScope
     listener: (event: OpencodeXStateEvent) => void
@@ -131,7 +165,7 @@ export const makeStateLog = Effect.fn("OpencodeXState.makeLog")(function* (
     ])
 
   const retentionFloor = Effect.fn("OpencodeXState.retentionFloor")(function* (scope: OpencodeXStateScope) {
-    const rows = yield* db
+    const rows = yield* read
       .select({ value: OpencodeXStateMetadataTable.value })
       .from(OpencodeXStateMetadataTable)
       .where(
@@ -148,7 +182,7 @@ export const makeStateLog = Effect.fn("OpencodeXState.makeLog")(function* (
 
   const position = Effect.fn("OpencodeXState.position")(function* (scope: OpencodeXStateScope) {
     const retained =
-      (yield* db
+      (yield* read
         .select({ value: max(OpencodeXStateEventTable.position) })
         .from(OpencodeXStateEventTable)
         .where(whereVisible(scope))
@@ -158,7 +192,7 @@ export const makeStateLog = Effect.fn("OpencodeXState.makeLog")(function* (
   })
 
   const revisionVector = Effect.fn("OpencodeXState.revisionVector")(function* (scope: OpencodeXStateScope) {
-    const rows = yield* db
+    const rows = yield* read
       .select({ domain: OpencodeXStateEventTable.domain, value: max(OpencodeXStateEventTable.position) })
       .from(OpencodeXStateEventTable)
       .where(whereVisible(scope))
@@ -181,55 +215,127 @@ export const makeStateLog = Effect.fn("OpencodeXState.makeLog")(function* (
     return cursorAt(scope, yield* position(scope))
   })
 
+  // Skipped passes are only meaningful as a streak, so the count has to outlive
+  // a single pass. `maintain` is serialised by the barrier, so a plain counter
+  // is enough.
+  let skippedPasses = 0
+
   const maintain = Effect.fn("OpencodeXState.maintain")(function* () {
+    // `event_barrier_slow_hold` reports only the total time this pass pins the
+    // process-wide permit shut, and production showed holds up to 39.9s against
+    // a pass whose SQL measures ~13ms on the live 100k-row journal. The three
+    // phases have completely different causes, so split them:
+    //   reserve_ms — waiting for the process's single SQLite connection permit
+    //     (Semaphore(1) in packages/core/src/database/sqlite.bun.ts) plus BEGIN
+    //     IMMEDIATE. The barrier is already held here, so any unrelated holder
+    //     of that connection — or anything blocking the single JS thread, since
+    //     bun:sqlite is synchronous — is charged to this pass. The connection
+    //     itself reports the same wait as `db_write_queue_slow scope=transaction`
+    //     (packages/core/src/database/telemetry.ts), naming the queued fiber.
+    //   sql_ms   — the pass's own scans and delete. Bounded by maintenanceBatchSize.
+    //   commit_ms — COMMIT, i.e. the WAL write.
+    //
+    // `maintenanceBudgetMs` caps the whole window. The pass is idempotent, runs
+    // on a forever-loop and deletes a bounded batch, so abandoning one costs
+    // nothing but a later convergence — far less than pinning every writer in
+    // the process behind somebody else's connection hold.
+    //
+    // Interruption boundary: only the connection reservation and the pass's own
+    // SQL are inside the interruptible window. `EffectSQLiteSession.withTransaction`
+    // (packages/effect-drizzle-sqlite/src/effect-sqlite/session.ts:119) runs the
+    // whole transaction under `Effect.uninterruptibleMask` and re-opens
+    // interruption for exactly two regions: the reservation (:146) and
+    // `restore(effect)`, the body (:162). `begin immediate`, `commit` and
+    // `rollback` are outside both, so a budget expiry can only land before
+    // `begin` — where nothing has been written — or inside the body, which then
+    // unwinds through the uninterruptible `rollback`. It can never land during
+    // `commit` and leave the shared connection with an open transaction.
+    let began = 0
+    let ended = 0
+    let removed = 0
     yield* events.barrier(
-      db
-        .transaction(
-          (transaction) =>
-            Effect.gen(function* () {
-              const boundary = yield* transaction
-                .select({ position: OpencodeXStateEventTable.position })
-                .from(OpencodeXStateEventTable)
-                .orderBy(desc(OpencodeXStateEventTable.position))
-                .limit(1)
-                .offset(settings.retentionEvents - 1)
-                .get()
-              const expired = lt(OpencodeXStateEventTable.created_at, Date.now() - settings.retentionMs)
-              const removable = boundary
-                ? or(expired, lt(OpencodeXStateEventTable.position, boundary.position))
-                : expired
-              const rows = yield* transaction
-                .select({ position: OpencodeXStateEventTable.position })
-                .from(OpencodeXStateEventTable)
-                .where(removable)
-                .orderBy(asc(OpencodeXStateEventTable.position))
-                .limit(settings.maintenanceBatchSize)
-                .all()
-              if (rows.length === 0) return
-              const floor = Math.max(...rows.map((row) => row.position))
-              yield* transaction
-                .delete(OpencodeXStateEventTable)
-                .where(inArray(OpencodeXStateEventTable.position, rows.map((row) => row.position)))
-                .run()
-              const previous = yield* transaction
-                .select({ value: OpencodeXStateMetadataTable.value })
-                .from(OpencodeXStateMetadataTable)
-                .where(eq(OpencodeXStateMetadataTable.key, JOURNAL_RETENTION_KEY))
-                .get()
-              const previousFloor = Number(previous?.value ?? 0)
-              const nextFloor = Math.max(Number.isFinite(previousFloor) ? previousFloor : 0, floor)
-              yield* transaction
-                .insert(OpencodeXStateMetadataTable)
-                .values({ key: JOURNAL_RETENTION_KEY, value: String(nextFloor) })
-                .onConflictDoUpdate({
-                  target: OpencodeXStateMetadataTable.key,
-                  set: { value: String(nextFloor) },
-                })
-                .run()
-            }),
-          { behavior: "immediate" },
+      Effect.gen(function* () {
+        const entered = yield* Clock.currentTimeMillis
+        const completed = yield* db
+          .transaction(
+            (transaction) =>
+              Effect.gen(function* () {
+                began = yield* Clock.currentTimeMillis
+                const boundary = yield* transaction
+                  .select({ position: OpencodeXStateEventTable.position })
+                  .from(OpencodeXStateEventTable)
+                  .orderBy(desc(OpencodeXStateEventTable.position))
+                  .limit(1)
+                  .offset(settings.retentionEvents - 1)
+                  .get()
+                const expired = lt(OpencodeXStateEventTable.created_at, Date.now() - settings.retentionMs)
+                const removable = boundary
+                  ? or(expired, lt(OpencodeXStateEventTable.position, boundary.position))
+                  : expired
+                const rows = yield* transaction
+                  .select({ position: OpencodeXStateEventTable.position })
+                  .from(OpencodeXStateEventTable)
+                  .where(removable)
+                  .orderBy(asc(OpencodeXStateEventTable.position))
+                  .limit(settings.maintenanceBatchSize)
+                  .all()
+                if (rows.length === 0) return
+                removed = rows.length
+                const floor = Math.max(...rows.map((row) => row.position))
+                yield* transaction
+                  .delete(OpencodeXStateEventTable)
+                  .where(inArray(OpencodeXStateEventTable.position, rows.map((row) => row.position)))
+                  .run()
+                const previous = yield* transaction
+                  .select({ value: OpencodeXStateMetadataTable.value })
+                  .from(OpencodeXStateMetadataTable)
+                  .where(eq(OpencodeXStateMetadataTable.key, JOURNAL_RETENTION_KEY))
+                  .get()
+                const previousFloor = Number(previous?.value ?? 0)
+                const nextFloor = Math.max(Number.isFinite(previousFloor) ? previousFloor : 0, floor)
+                yield* transaction
+                  .insert(OpencodeXStateMetadataTable)
+                  .values({ key: JOURNAL_RETENTION_KEY, value: String(nextFloor) })
+                  .onConflictDoUpdate({
+                    target: OpencodeXStateMetadataTable.key,
+                    set: { value: String(nextFloor) },
+                  })
+                  .run()
+              }).pipe(
+                // Runs on both exits and before COMMIT, so an early return still
+                // separates the pass's own SQL from the commit that follows it.
+                Effect.ensuring(
+                  Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                    Effect.sync(() => {
+                      ended = now
+                    }),
+                  ),
+                ),
+              ),
+            { behavior: "immediate" },
+          )
+          .pipe(Effect.orDie, Effect.timeoutOption(Duration.millis(settings.maintenanceBudgetMs)))
+        const left = yield* Clock.currentTimeMillis
+        if (Option.isNone(completed)) {
+          skippedPasses += 1
+          // `began` stays 0 when the budget expired before `begin immediate`, so
+          // the whole window was the reservation.
+          const reserve = began === 0 ? left - entered : began - entered
+          const detail = `reserve_ms=${reserve} budget_ms=${settings.maintenanceBudgetMs} consecutive_skips=${skippedPasses} batch=${settings.maintenanceBatchSize}`
+          yield* skippedPasses < settings.maintenanceSkipStreak
+            ? Effect.logWarning(`state_maintain_skipped ${detail}`)
+            : // Retention has not run for `maintenanceSkipStreak` passes: the
+              // journal is growing unbounded, which is a different problem from
+              // one pass yielding to a busy connection.
+              Effect.logError(`state_maintain_starved ${detail}`)
+          return
+        }
+        skippedPasses = 0
+        if (left - entered < settings.maintenanceSlowMs) return
+        yield* Effect.logWarning(
+          `state_maintain_slow_pass total_ms=${left - entered} reserve_ms=${began - entered} sql_ms=${ended - began} commit_ms=${left - ended} removed=${removed} batch=${settings.maintenanceBatchSize}`,
         )
-        .pipe(Effect.orDie),
+      }),
     )
   })
 

@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test"
 import { SessionLegacy } from "@opencode-ai/core/session/legacy"
 import path from "path"
-import { tool, type ModelMessage } from "ai"
+import { APICallError, tool, type ModelMessage } from "ai"
 import { Cause, Effect, Exit, Fiber, Layer, Stream } from "effect"
 import { InstanceRef } from "../../src/effect/instance-ref"
 import { HttpClientRequest, HttpClientResponse } from "effect/unstable/http"
@@ -11,6 +11,7 @@ import { LLMClient, RequestExecutor, WebSocketExecutor } from "@opencode-ai/llm/
 import { Auth } from "@/auth"
 import { Config } from "@/config/config"
 import { Provider } from "@/provider/provider"
+import { ProviderError } from "@/provider/error"
 import { ProviderTransform } from "@/provider/transform"
 import { ModelsDev } from "@opencode-ai/core/models-dev"
 import { Plugin } from "@/plugin"
@@ -167,6 +168,125 @@ describe("session.llm.hasToolCalls", () => {
       },
     ] as ModelMessage[]
     expect(LLM.hasToolCalls(messages)).toBe(true)
+  })
+})
+
+describe("session.llm stream error logging", () => {
+  test("sanitizes the AI SDK onError wrapper without retaining provider secrets", () => {
+    const sentinel = "provider-secret-aGVhZGVyLWJvZHk="
+    const error = new APICallError({
+      message: sentinel,
+      url: `https://user:${sentinel}@api.example.com/v1/chat?token=${sentinel}#${sentinel}`,
+      requestBodyValues: { sentinel },
+      statusCode: 429,
+      responseHeaders: { authorization: `Bearer ${sentinel}` },
+      responseBody: sentinel,
+      isRetryable: true,
+    })
+    Object.assign(error, { cause: { sentinel }, data: { sentinel }, headers: { sentinel }, stack: sentinel })
+
+    const result = LLM.sanitizeStreamError({ error })
+    const serialized = JSON.stringify(result)
+
+    expect(result).toEqual({
+      name: "AI_APICallError",
+      statusCode: 429,
+      isRetryable: true,
+      url: "https://api.example.com",
+    })
+    expect(serialized).not.toContain(sentinel)
+    expect(serialized).not.toContain("user:")
+    expect(new TextEncoder().encode(serialized).byteLength).toBeLessThanOrEqual(512)
+  })
+
+  test("returns a bounded fallback for circular and throwing values", () => {
+    const circular: { self?: unknown } = {}
+    circular.self = circular
+    const throwing = new Proxy(
+      new APICallError({
+        message: "ignored",
+        url: "https://api.example.com",
+        requestBodyValues: {},
+        statusCode: 500,
+        responseHeaders: {},
+        responseBody: "ignored",
+        isRetryable: false,
+      }),
+      {
+        get() {
+          throw new Error("getter must not escape")
+        },
+      },
+    )
+
+    expect(() => LLM.sanitizeStreamError({ error: circular })).not.toThrow()
+    expect(LLM.sanitizeStreamError({ error: circular })).toEqual({ name: "UnknownStreamError" })
+    expect(() => LLM.sanitizeStreamError({ error: throwing })).not.toThrow()
+    expect(LLM.sanitizeStreamError({ error: throwing })).toEqual({ name: "UnknownStreamError" })
+  })
+
+  test("rejects primitive nested errors and throwing wrapper accessors", () => {
+    for (const error of [null, "provider error", 429]) {
+      expect(() => LLM.sanitizeStreamError({ error })).not.toThrow()
+      expect(LLM.sanitizeStreamError({ error })).toEqual({ name: "UnknownStreamError" })
+    }
+    const throwingWrapper = {
+      get error(): unknown {
+        throw new Error("wrapper getter must not escape")
+      },
+    }
+
+    expect(() => LLM.sanitizeStreamError(throwingWrapper)).not.toThrow()
+    expect(LLM.sanitizeStreamError(throwingWrapper)).toEqual({ name: "UnknownStreamError" })
+  })
+
+  test("omits malformed fields and oversized origins from recognized API errors", () => {
+    const error = new APICallError({
+      message: "ignored",
+      url: `https://${"a".repeat(300)}.example.com/path`,
+      requestBodyValues: {},
+      statusCode: 700,
+      responseHeaders: {},
+      responseBody: "ignored",
+      isRetryable: false,
+    })
+
+    const result = LLM.sanitizeStreamError({ error })
+    expect(result).toEqual({ name: "AI_APICallError", isRetryable: false })
+    expect(new TextEncoder().encode(JSON.stringify(result)).byteLength).toBeLessThanOrEqual(512)
+  })
+
+  test("sanitizes native provider and tool error events", () => {
+    const secret = "native-upstream-secret"
+    const redact = ProviderError.redactor({ providerKey: secret })
+
+    const provider = LLM.sanitizeEvent(
+      { type: "provider-error", message: `denied ${secret}`, retryable: false, providerMetadata: { test: { secret } } },
+      redact,
+    )
+    const toolError = LLM.sanitizeEvent(
+      {
+        type: "tool-error",
+        id: "call_native",
+        name: "bash",
+        message: secret,
+        error: new Error(secret),
+        providerMetadata: { test: { secret } },
+      },
+      redact,
+    )
+
+    expect(JSON.stringify(provider)).not.toContain(secret)
+    expect(JSON.stringify(toolError)).not.toContain(secret)
+    expect(provider).toEqual({ type: "provider-error", message: "denied [REDACTED]", retryable: false })
+    expect(toolError).toMatchObject({ type: "tool-error", id: "call_native", name: "bash" })
+  })
+
+  test("sanitizes invalid tool repair errors before making them visible", () => {
+    const secret = "repair-upstream-secret"
+    const redact = ProviderError.redactor({ providerKey: secret })
+
+    expect(LLM.sanitizeErrorMessage(new Error(`invalid input ${secret}`), redact)).toBe("invalid input [REDACTED]")
   })
 })
 
@@ -351,6 +471,53 @@ describe("session.llm.ai-sdk adapter", () => {
       message: error.message,
       error,
     })
+  })
+
+  test("redacts provider errors before emitting adapter failures and tool errors", async () => {
+    const secret = "adapter-upstream-secret"
+    const redact = ProviderError.redactor({ headers: { "x-custom-auth": secret } })
+    const apiError = () =>
+      new APICallError({
+        message: `denied ${secret}`,
+        url: `https://example.test/v1?token=${secret}`,
+        requestBodyValues: { token: secret },
+        statusCode: 401,
+        responseHeaders: { "x-debug": secret, "x-request-id": "req-safe" },
+        responseBody: `echo ${secret}`,
+        isRetryable: false,
+      })
+
+    const failure = await Effect.runPromise(
+      Effect.flip(
+        LLMAISDK.toLLMEvents(
+          LLMAISDK.adapterState(),
+          uncheckedAdapterEvent({ type: "error", error: apiError() }),
+          redact,
+        ),
+      ),
+    )
+    expect(JSON.stringify(MessageV2.fromError(failure, { providerID: ProviderV2.ID.make("test") }))).not.toContain(
+      secret,
+    )
+
+    const events = await Effect.runPromise(
+      LLMAISDK.toLLMEvents(
+        LLMAISDK.adapterState(),
+        uncheckedAdapterEvent({
+          type: "tool-error",
+          toolCallId: "call_secret",
+          toolName: "bash",
+          input: {},
+          error: apiError(),
+          providerMetadata: { upstream: { debug: secret } },
+        }),
+        redact,
+      ),
+    )
+    expect(events).toHaveLength(1)
+    expect(JSON.stringify(events[0])).not.toContain(secret)
+    expect(events[0]).toMatchObject({ type: "tool-error", id: "call_secret", name: "bash" })
+    expect(events[0]).not.toHaveProperty("providerMetadata")
   })
 
   test("emits undefined usage when every AI SDK usage field is missing", async () => {

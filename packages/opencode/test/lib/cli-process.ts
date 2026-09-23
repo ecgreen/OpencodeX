@@ -52,17 +52,23 @@ function cliArgv(args: string[]) {
  * Default ceiling for a single CLI invocation.
  *
  * This is a backstop against a genuinely wedged child, not an assertion about
- * speed - no test here is trying to prove the CLI is fast. It was 30s, which
- * the Windows runner overshot by 1-3% on the three run-process cases that make
- * an LLM round trip, turning "slower machine" into a red build. Give it real
- * headroom and let the per-test `timeoutMs` opt down when a test is
- * specifically asserting promptness.
+ * speed - no test here is trying to prove the CLI is fast. Hosted Windows can
+ * take longer than 45s to start the bundled CLI under load, so it gets 90s of
+ * headroom while other platforms retain the measured 45s default. Per-test
+ * `timeoutMs` can still opt down when a test is specifically asserting
+ * promptness.
  *
- * Kept below the 60s bun per-test timeout these suites declare, deliberately:
- * this path kills the child through the scope finalizer, whereas bun expiring
- * first would fail the test and leak the subprocess.
+ * Callers must keep Bun's per-test deadline above this ceiling so this path
+ * kills the child through the scope finalizer instead of Bun expiring first.
  */
-const defaultTimeoutMs = Number(process.env["OPENCODE_TEST_CLI_TIMEOUT_MS"] ?? 45_000)
+export function cliProcessDefaultTimeout(
+  platform = process.platform,
+  configured = process.env["OPENCODE_TEST_CLI_TIMEOUT_MS"],
+) {
+  return Number(configured ?? (platform === "win32" ? 90_000 : 45_000))
+}
+
+const defaultTimeoutMs = cliProcessDefaultTimeout()
 
 /*
  * Budget for "the child got far enough to do the thing", where the thing is
@@ -114,7 +120,6 @@ function isolatedEnv(home: string, configJson: string): Record<string, string> {
     OPENCODE_DISABLE_AUTOUPDATE: "1",
     OPENCODE_DISABLE_AUTOCOMPACT: "1",
     OPENCODE_DISABLE_MODELS_FETCH: "1",
-    OPENCODE_AUTH_CONTENT: "{}",
   }
 }
 
@@ -157,11 +162,19 @@ export type ServeHandle = {
   readonly url: string
   readonly hostname: string
   readonly port: number
+  // Test-only child identity; never exposed through the server API.
+  readonly pid: number
   // Sends SIGTERM. The scope finalizer also calls this, so tests rarely need
   // to invoke it directly — useful for tests that assert exit behavior.
   readonly kill: () => void
   // Resolves with the exit code once the process exits. Bun returns a number.
   readonly exited: Promise<number>
+  // Everything the child has written to stderr so far. With `--print-logs`
+  // in `extraArgs` this is the server log, so a test can assert on structured
+  // INFO lines (e.g. `db_connection_open`) without a log file.
+  readonly stderr: () => string
+  // Includes the readiness line and any subsequent child stdout.
+  readonly stdout: () => string
 }
 
 // `opencode acp` speaks newline-delimited JSON-RPC over stdin/stdout. It is
@@ -237,10 +250,9 @@ export function withCliFixture<A, E>(
      * a leftover temp directory is not worth failing a green test over.
      */
     const home = yield* Effect.acquireRelease(fs.makeTempDirectory({ prefix: "oc-cli-" }), (dir) =>
-      fs.remove(dir, { recursive: true }).pipe(
-        Effect.retry({ times: 20, schedule: Schedule.spaced(Duration.millis(100)) }),
-        Effect.ignore,
-      ),
+      fs
+        .remove(dir, { recursive: true })
+        .pipe(Effect.retry({ times: 20, schedule: Schedule.spaced(Duration.millis(100)) }), Effect.ignore),
     )
 
     const configJson = JSON.stringify(testProviderConfig(llm.url))
@@ -310,29 +322,20 @@ export function withCliFixture<A, E>(
       if (opts?.hostname) argv.push("--hostname", opts.hostname)
       if (opts?.extraArgs) argv.push(...opts.extraArgs)
 
-      // Acquire the subprocess; release sends SIGTERM and awaits exit on
-      // scope close. Wrapped in Effect.ignore so a flaky kill doesn't surface
-      // as a finalizer error during test teardown.
-      const proc = yield* Effect.acquireRelease(
-        Effect.sync(() =>
-          Bun.spawn(["bun", ...cliArgv(argv)], {
-            cwd: home,
-            env: { ...process.env, ...env, ...opts?.env },
-            stdout: "pipe",
-            stderr: "pipe",
-          }),
-        ),
-        (p) =>
-          Effect.promise(() => {
-            p.kill()
-            return p.exited
-          }).pipe(Effect.ignore),
+      const proc = yield* Effect.sync(() =>
+        Bun.spawn(["bun", ...cliArgv(argv)], {
+          cwd: home,
+          env: { ...process.env, ...env, ...opts?.env },
+          stdout: "pipe",
+          stderr: "pipe",
+        }),
       )
 
       // Tail buffer so timeout failures can include stderr context. The fork
       // also keeps the OS pipe buffer from filling and wedging the child.
       const stderrChunks: string[] = []
       yield* forkStderrDrain(proc.stderr, stderrChunks)
+      const stdoutChunks: string[] = []
 
       // Watch stdout line-by-line for the listening sentinel. Format
       // (see src/cli/cmd/serve.ts):
@@ -344,11 +347,22 @@ export function withCliFixture<A, E>(
           Stream.decodeText(),
           Stream.splitLines,
           Stream.runForEach((line) => {
+            stdoutChunks.push(line + "\n")
             const m = line.match(readyRe)
             return m ? Deferred.succeed(readyDeferred, { url: m[1], hostname: m[2], port: Number(m[3]) }) : Effect.void
           }),
           Effect.ignore({ log: true }),
         ),
+      )
+
+      // Register after stream drains so shutdown kills the child before the
+      // drains are interrupted; otherwise a child writing during SIGTERM can
+      // block on a closed pipe and leave the scope waiting for `exited`.
+      yield* Effect.addFinalizer(() =>
+        Effect.promise(() => {
+          proc.kill()
+          return proc.exited
+        }).pipe(Effect.ignore),
       )
 
       const readyTimeoutMs = opts?.readyTimeoutMs ?? Duration.toMillis(cliBootBudget)
@@ -369,10 +383,13 @@ export function withCliFixture<A, E>(
         url: match.url,
         hostname: match.hostname,
         port: match.port,
+        pid: proc.pid,
         kill: () => {
           proc.kill()
         },
-        exited: proc.exited as Promise<number>,
+        exited: proc.exited,
+        stderr: () => stderrChunks.join(""),
+        stdout: () => stdoutChunks.join(""),
       } satisfies ServeHandle
     })
 
@@ -451,7 +468,7 @@ export function withCliFixture<A, E>(
         receive: Queue.take(responses),
         // proc.stdin.end() is idempotent in Bun; no try/catch needed.
         close: () => proc.stdin.end(),
-        exited: proc.exited as Promise<number>,
+        exited: proc.exited,
         stderr: () => stderrChunks.join(""),
       } satisfies AcpHandle
     })
@@ -506,9 +523,14 @@ export const cliIt = {
     body: (input: CliFixture) => Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient>,
     opts?: number | TestOptions,
   ) => it.live(name, () => withCliFixture(body), opts),
+  // CLI subprocess startup is substantially more contended on Windows. Keep
+  // these serial there while retaining the measured concurrent speedup elsewhere.
   concurrent: <A, E>(
     name: string,
     body: (input: CliFixture) => Effect.Effect<A, E, Scope.Scope | HttpClient.HttpClient>,
     opts?: number | TestOptions,
-  ) => test.concurrent(name, () => Effect.runPromise(Effect.scoped(withCliFixture(body))), opts),
+  ) =>
+    process.platform === "win32"
+      ? it.live(name, () => withCliFixture(body), opts)
+      : test.concurrent(name, () => Effect.runPromise(Effect.scoped(withCliFixture(body))), opts),
 }

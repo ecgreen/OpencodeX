@@ -5,6 +5,7 @@ export type ClientOptions = {
 }
 
 export type Event =
+  | EventProviderAuthChanged
   | EventModelsDevRefreshed
   | EventPluginAdded
   | EventCatalogModelUpdated
@@ -18,16 +19,16 @@ export type Event =
   | EventMessagePartUpdated
   | EventMessagePartRemoved
   | EventMessagePartDelta
+  | EventQuestionRejected
+  | EventPermissionReplied
   | EventSessionStatus
   | EventSessionIdle
   | EventPermissionAsked
-  | EventPermissionReplied
   | EventSessionDiff
   | EventSessionError
   | EventOpencodexSettingsUpdated
   | EventQuestionAsked
   | EventQuestionReplied
-  | EventQuestionRejected
   | EventTodoUpdated
   | EventSessionCompacted
   | EventLspUpdated
@@ -54,6 +55,9 @@ export type Event =
   | EventOpencodexGoalUpdated
   | EventOpencodexGoalDeleted
   | EventOpencodexGuiBridgeRequest
+  | EventOpencodexSwarmCreated
+  | EventOpencodexSwarmUpdated
+  | EventOpencodexSwarmDeleted
   | EventWorkspaceReady
   | EventWorkspaceFailed
   | EventWorkspaceStatus
@@ -61,9 +65,6 @@ export type Event =
   | EventWorktreeFailed
   | EventInstallationUpdated
   | EventInstallationUpdateAvailable
-  | EventOpencodexSwarmCreated
-  | EventOpencodexSwarmUpdated
-  | EventOpencodexSwarmDeleted
   | EventOpencodexViewCreated
   | EventOpencodexViewUpdated
   | EventOpencodexViewReordered
@@ -631,15 +632,94 @@ export type Part =
 export type SessionStatus =
   | {
       type: "idle"
+      background?: {
+        running: boolean
+        jobs: Array<{
+          id: string
+          sessionID: string
+          status: "running" | "blocked" | "completed"
+          role: string
+          title: string
+          owner: string
+          completedAt?: number
+          delivery?: "pending" | "delivering" | "delivered" | "failed"
+        }>
+      }
     }
   | {
       type: "retry"
       attempt: number
       message: string
       next: number
+      background?: {
+        running: boolean
+        jobs: Array<{
+          id: string
+          sessionID: string
+          status: "running" | "blocked" | "completed"
+          role: string
+          title: string
+          owner: string
+          completedAt?: number
+          delivery?: "pending" | "delivering" | "delivered" | "failed"
+        }>
+      }
     }
   | {
       type: "busy"
+      background?: {
+        running: boolean
+        jobs: Array<{
+          id: string
+          sessionID: string
+          status: "running" | "blocked" | "completed"
+          role: string
+          title: string
+          owner: string
+          completedAt?: number
+          delivery?: "pending" | "delivering" | "delivered" | "failed"
+        }>
+      }
+    }
+  | {
+      type: "blocked"
+      background?: {
+        running: boolean
+        jobs: Array<{
+          id: string
+          sessionID: string
+          status: "running" | "blocked" | "completed"
+          role: string
+          title: string
+          owner: string
+          completedAt?: number
+          delivery?: "pending" | "delivering" | "delivered" | "failed"
+        }>
+      }
+      childSessionID: string
+      attemptedModels: Array<string>
+      error: string
+      retryAt?: number
+    }
+  | {
+      type: "monitoring"
+      background?: {
+        running: boolean
+        jobs: Array<{
+          id: string
+          sessionID: string
+          status: "running" | "blocked" | "completed"
+          role: string
+          title: string
+          owner: string
+          completedAt?: number
+          delivery?: "pending" | "delivering" | "delivered" | "failed"
+        }>
+      }
+      childSessionID?: string
+      monitorID?: string
+      since?: number
+      checkAfter?: number
     }
 
 export type QuestionOption = {
@@ -696,6 +776,7 @@ export type OpencodeXSessionState = {
   sessionID: string
   seenAt?: number
   reviewedAt?: number
+  markedUnreadAt?: number
   reviewedFiles: Array<string>
   timeUpdated: number
 }
@@ -705,6 +786,13 @@ export type GlobalEvent = {
   project?: string
   workspace?: string
   payload:
+    | {
+        id: string
+        type: "provider.auth.changed"
+        properties: {
+          [key: string]: unknown
+        }
+      }
     | {
         id: string
         type: "models-dev.refreshed"
@@ -812,6 +900,23 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "question.rejected"
+        properties: {
+          sessionID: string
+          requestID: string
+        }
+      }
+    | {
+        id: string
+        type: "permission.replied"
+        properties: {
+          sessionID: string
+          requestID: string
+          reply: "once" | "always" | "reject"
+        }
+      }
+    | {
+        id: string
         type: "session.status"
         properties: {
           sessionID: string
@@ -842,15 +947,6 @@ export type GlobalEvent = {
             messageID: string
             callID: string
           }
-        }
-      }
-    | {
-        id: string
-        type: "permission.replied"
-        properties: {
-          sessionID: string
-          requestID: string
-          reply: "once" | "always" | "reject"
         }
       }
     | {
@@ -904,14 +1000,6 @@ export type GlobalEvent = {
           sessionID: string
           requestID: string
           answers: Array<QuestionAnswer>
-        }
-      }
-    | {
-        id: string
-        type: "question.rejected"
-        properties: {
-          sessionID: string
-          requestID: string
         }
       }
     | {
@@ -1165,6 +1253,27 @@ export type GlobalEvent = {
       }
     | {
         id: string
+        type: "opencodex.swarm.created"
+        properties: {
+          swarmID: string
+        }
+      }
+    | {
+        id: string
+        type: "opencodex.swarm.updated"
+        properties: {
+          swarmID: string
+        }
+      }
+    | {
+        id: string
+        type: "opencodex.swarm.deleted"
+        properties: {
+          swarmID: string
+        }
+      }
+    | {
+        id: string
         type: "workspace.ready"
         properties: {
           name: string
@@ -1212,27 +1321,6 @@ export type GlobalEvent = {
         type: "installation.update-available"
         properties: {
           version: string
-        }
-      }
-    | {
-        id: string
-        type: "opencodex.swarm.created"
-        properties: {
-          swarmID: string
-        }
-      }
-    | {
-        id: string
-        type: "opencodex.swarm.updated"
-        properties: {
-          swarmID: string
-        }
-      }
-    | {
-        id: string
-        type: "opencodex.swarm.deleted"
-        properties: {
-          swarmID: string
         }
       }
     | {
@@ -1734,6 +1822,10 @@ export type Config = {
     primary_tools?: Array<string>
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
+    search_timeout?: number
+    stream_idle_timeout?: number
+    tool_inflight_timeout?: number
+    stale_execution_timeout?: number
     policies?: Array<ConfigV2ExperimentalPolicy>
   }
 }
@@ -2323,6 +2415,8 @@ export type OpencodeXSessionUiState = {
   sessionID: string
   seenAt?: number
   reviewedAt?: number
+  markedUnreadAt?: number
+  revision: number
   reviewedFiles: Array<string>
   displayStatus: OpencodeXSessionDisplayStatus
   updated: boolean
@@ -2446,6 +2540,12 @@ export type OpencodeXJob = {
   timeUpdated: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
 }
 
+export type OpencodeXSwarmFallbackModel = {
+  providerID: string
+  modelID: string
+  variant?: string
+}
+
 export type OpencodeXSwarmRole = {
   id: string
   swarmID: string
@@ -2454,6 +2554,7 @@ export type OpencodeXSwarmRole = {
   skill?: string
   providerID?: string
   modelID?: string
+  fallbackModels?: Array<OpencodeXSwarmFallbackModel>
   variant?: string
   modelProfile?: string
   status: "planned" | "queued" | "running" | "cancelling" | "blocked" | "failed" | "completed" | "cancelled"
@@ -2806,6 +2907,7 @@ export type OpencodeXSwarmRoleInput = {
   skill?: string
   providerID?: string
   modelID?: string
+  fallbackModels?: Array<OpencodeXSwarmFallbackModel>
   variant?: string
   modelProfile?: string
   instructions: string
@@ -2826,6 +2928,11 @@ export type OpencodeXSwarmCreateInput = {
   }
 }
 
+export type ValidationError = {
+  _tag: "ValidationError"
+  message: string
+}
+
 export type OpencodeXSwarmUpdateInput = {
   title?: string
   roles?: Array<OpencodeXSwarmRoleInput>
@@ -2844,6 +2951,7 @@ export type OpencodeXSwarmUpdateRoleInput = {
   skill?: string
   providerID?: string
   modelID?: string
+  fallbackModels?: Array<OpencodeXSwarmFallbackModel>
   variant?: string
   modelProfile?: string
   instructions?: string
@@ -3650,6 +3758,14 @@ export type ConfigV2ExperimentalPolicy = {
 
 export type SessionDelivery = "immediate" | "deferred"
 
+export type EventProviderAuthChanged = {
+  id: string
+  type: "provider.auth.changed"
+  properties: {
+    [key: string]: unknown
+  }
+}
+
 export type EventModelsDevRefreshed = {
   id: string
   type: "models-dev.refreshed"
@@ -3866,6 +3982,25 @@ export type EventMessagePartDelta = {
   }
 }
 
+export type EventQuestionRejected = {
+  id: string
+  type: "question.rejected"
+  properties: {
+    sessionID: string
+    requestID: string
+  }
+}
+
+export type EventPermissionReplied = {
+  id: string
+  type: "permission.replied"
+  properties: {
+    sessionID: string
+    requestID: string
+    reply: "once" | "always" | "reject"
+  }
+}
+
 export type EventSessionStatus = {
   id: string
   type: "session.status"
@@ -3900,16 +4035,6 @@ export type EventPermissionAsked = {
       messageID: string
       callID: string
     }
-  }
-}
-
-export type EventPermissionReplied = {
-  id: string
-  type: "permission.replied"
-  properties: {
-    sessionID: string
-    requestID: string
-    reply: "once" | "always" | "reject"
   }
 }
 
@@ -3968,15 +4093,6 @@ export type EventQuestionReplied = {
     sessionID: string
     requestID: string
     answers: Array<QuestionAnswer>
-  }
-}
-
-export type EventQuestionRejected = {
-  id: string
-  type: "question.rejected"
-  properties: {
-    sessionID: string
-    requestID: string
   }
 }
 
@@ -4201,6 +4317,30 @@ export type EventOpencodexGuiBridgeRequest = {
   }
 }
 
+export type EventOpencodexSwarmCreated = {
+  id: string
+  type: "opencodex.swarm.created"
+  properties: {
+    swarmID: string
+  }
+}
+
+export type EventOpencodexSwarmUpdated = {
+  id: string
+  type: "opencodex.swarm.updated"
+  properties: {
+    swarmID: string
+  }
+}
+
+export type EventOpencodexSwarmDeleted = {
+  id: string
+  type: "opencodex.swarm.deleted"
+  properties: {
+    swarmID: string
+  }
+}
+
 export type EventWorkspaceReady = {
   id: string
   type: "workspace.ready"
@@ -4256,30 +4396,6 @@ export type EventInstallationUpdateAvailable = {
   type: "installation.update-available"
   properties: {
     version: string
-  }
-}
-
-export type EventOpencodexSwarmCreated = {
-  id: string
-  type: "opencodex.swarm.created"
-  properties: {
-    swarmID: string
-  }
-}
-
-export type EventOpencodexSwarmUpdated = {
-  id: string
-  type: "opencodex.swarm.updated"
-  properties: {
-    swarmID: string
-  }
-}
-
-export type EventOpencodexSwarmDeleted = {
-  id: string
-  type: "opencodex.swarm.deleted"
-  properties: {
-    swarmID: string
   }
 }
 
@@ -4479,10 +4595,52 @@ export type GlobalHealthResponses = {
     healthy: true
     version: string
     active: boolean
+    processRole: string
+    runID: string
+    databaseID: string
+    coordinatorKey: string
+    eventBusID: string
   }
 }
 
 export type GlobalHealthResponse = GlobalHealthResponses[keyof GlobalHealthResponses]
+
+export type GlobalRestartReadinessData = {
+  body?: never
+  path?: never
+  query?: {
+    excludeSessionID?: string
+  }
+  url: "/global/restart-readiness"
+}
+
+export type GlobalRestartReadinessErrors = {
+  /**
+   * Bad request
+   */
+  400: BadRequestError
+}
+
+export type GlobalRestartReadinessError = GlobalRestartReadinessErrors[keyof GlobalRestartReadinessErrors]
+
+export type GlobalRestartReadinessResponses = {
+  /**
+   * Restart readiness information
+   */
+  200: {
+    ready: boolean
+    checkedAt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    blockers: {
+      sessionExecutions: boolean
+      sessionCommands: boolean
+      sessionInteractions: boolean
+      jobs: boolean
+      swarms: boolean
+    }
+  }
+}
+
+export type GlobalRestartReadinessResponse = GlobalRestartReadinessResponses[keyof GlobalRestartReadinessResponses]
 
 export type GlobalEventData = {
   body?: never
@@ -6426,8 +6584,10 @@ export type OpencodexStateEventResponse = OpencodexStateEventResponses[keyof Ope
 export type OpencodexSessionStateUpdateData = {
   body?: {
     expectedReviewedFiles?: Array<string>
+    expectedRevision?: number
     seenAt?: number
     reviewedAt?: number
+    markedUnread?: boolean
     reviewedFiles?: Array<string>
   }
   path: {
@@ -8466,9 +8626,9 @@ export type OpencodexSwarmCreateData = {
 
 export type OpencodexSwarmCreateErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * ProjectNotFoundError
    */
@@ -8497,9 +8657,9 @@ export type OpencodexSwarmDeleteData = {
 
 export type OpencodexSwarmDeleteErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -8528,9 +8688,9 @@ export type OpencodexSwarmGetData = {
 
 export type OpencodexSwarmGetErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -8559,9 +8719,9 @@ export type OpencodexSwarmUpdateData = {
 
 export type OpencodexSwarmUpdateErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -8590,9 +8750,9 @@ export type OpencodexSwarmCancelData = {
 
 export type OpencodexSwarmCancelErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -8621,9 +8781,9 @@ export type OpencodexSwarmRoleAddData = {
 
 export type OpencodexSwarmRoleAddErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -8653,9 +8813,9 @@ export type OpencodexSwarmRoleUpdateData = {
 
 export type OpencodexSwarmRoleUpdateErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -9825,9 +9985,9 @@ export type SessionCreateData = {
 
 export type SessionCreateErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
 }
 
 export type SessionCreateError = SessionCreateErrors[keyof SessionCreateErrors]
@@ -9870,6 +10030,139 @@ export type SessionStatusResponses = {
 }
 
 export type SessionStatusResponse = SessionStatusResponses[keyof SessionStatusResponses]
+
+export type SessionTreeData = {
+  body?: never
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+    scope?: "project"
+    path?: string
+    start?: string
+    search?: string
+    limit?: string
+    live?: "true" | "false"
+  }
+  url: "/session/tree"
+}
+
+export type SessionTreeErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type SessionTreeError = SessionTreeErrors[keyof SessionTreeErrors]
+
+export type SessionTreeResponses = {
+  /**
+   * List session tree
+   */
+  200: Array<{
+    id: string
+    slug: string
+    projectID: string
+    workspaceID?: string
+    directory: string
+    path?: string
+    parentID?: string
+    summary?: {
+      additions: number
+      deletions: number
+      files: number
+      diffs?: Array<SnapshotFileDiff>
+    }
+    cost?: number
+    tokens?: {
+      input: number
+      output: number
+      reasoning: number
+      cache: {
+        read: number
+        write: number
+      }
+    }
+    title: string
+    agent?: string
+    model?: {
+      id: string
+      providerID: string
+      variant?: string
+    }
+    version: string
+    metadata?: {
+      [key: string]: unknown
+    }
+    time: {
+      created: number
+      updated: number
+      compacting?: number
+      archived?: number
+    }
+    permission?: PermissionRuleset
+    revert?: {
+      messageID: string
+      partID?: string
+      snapshot?: string
+      diff?: string
+    }
+    status: SessionStatus
+    children: Array<{
+      id: string
+      slug: string
+      projectID: string
+      workspaceID?: string
+      directory: string
+      path?: string
+      parentID?: string
+      summary?: {
+        additions: number
+        deletions: number
+        files: number
+        diffs?: Array<SnapshotFileDiff>
+      }
+      cost?: number
+      tokens?: {
+        input: number
+        output: number
+        reasoning: number
+        cache: {
+          read: number
+          write: number
+        }
+      }
+      title: string
+      agent?: string
+      model?: {
+        id: string
+        providerID: string
+        variant?: string
+      }
+      version: string
+      metadata?: {
+        [key: string]: unknown
+      }
+      time: {
+        created: number
+        updated: number
+        compacting?: number
+        archived?: number
+      }
+      permission?: PermissionRuleset
+      revert?: {
+        messageID: string
+        partID?: string
+        snapshot?: string
+        diff?: string
+      }
+      status: SessionStatus
+    }>
+  }>
+}
+
+export type SessionTreeResponse = SessionTreeResponses[keyof SessionTreeResponses]
 
 export type SessionDeleteData = {
   body?: never
@@ -9968,9 +10261,9 @@ export type SessionUpdateData = {
 
 export type SessionUpdateErrors = {
   /**
-   * BadRequest | InvalidRequestError
+   * BadRequest | ValidationError | InvalidRequestError
    */
-  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  400: EffectHttpApiErrorBadRequest | ValidationError | InvalidRequestError
   /**
    * NotFoundError
    */
@@ -9996,6 +10289,7 @@ export type SessionChildrenData = {
   query?: {
     directory?: string
     workspace?: string
+    state?: "all" | "live"
   }
   url: "/session/{sessionID}/children"
 }
@@ -10017,10 +10311,96 @@ export type SessionChildrenResponses = {
   /**
    * List of children
    */
-  200: Array<Session>
+  200: Array<{
+    id: string
+    slug: string
+    projectID: string
+    workspaceID?: string
+    directory: string
+    path?: string
+    parentID?: string
+    summary?: {
+      additions: number
+      deletions: number
+      files: number
+      diffs?: Array<SnapshotFileDiff>
+    }
+    cost?: number
+    tokens?: {
+      input: number
+      output: number
+      reasoning: number
+      cache: {
+        read: number
+        write: number
+      }
+    }
+    title: string
+    agent?: string
+    model?: {
+      id: string
+      providerID: string
+      variant?: string
+    }
+    version: string
+    metadata?: {
+      [key: string]: unknown
+    }
+    time: {
+      created: number
+      updated: number
+      compacting?: number
+      archived?: number
+    }
+    permission?: PermissionRuleset
+    revert?: {
+      messageID: string
+      partID?: string
+      snapshot?: string
+      diff?: string
+    }
+    status: SessionStatus
+  }>
 }
 
 export type SessionChildrenResponse = SessionChildrenResponses[keyof SessionChildrenResponses]
+
+export type SessionChildRetryData = {
+  body?: never
+  path: {
+    sessionID: string
+    childSessionID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/child/{childSessionID}/retry"
+}
+
+export type SessionChildRetryErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type SessionChildRetryError = SessionChildRetryErrors[keyof SessionChildRetryErrors]
+
+export type SessionChildRetryResponses = {
+  /**
+   * Started blocked child retry
+   */
+  200: {
+    childSessionID: string
+    attempt: number | "NaN" | "Infinity" | "-Infinity" | "Infinity" | "-Infinity" | "NaN"
+    providerID: string
+    modelID: string
+    status: "busy"
+  }
+}
+
+export type SessionChildRetryResponse = SessionChildRetryResponses[keyof SessionChildRetryResponses]
 
 export type SessionTodoData = {
   body?: never
@@ -10097,6 +10477,7 @@ export type SessionMessagesData = {
     workspace?: string
     limit?: number
     renderBudget?: number
+    partBudget?: string
     before?: string
   }
   url: "/session/{sessionID}/message"
@@ -10322,6 +10703,43 @@ export type SessionAbortResponses = {
 }
 
 export type SessionAbortResponse = SessionAbortResponses[keyof SessionAbortResponses]
+
+export type SessionCancelQueuedData = {
+  body?: never
+  path: {
+    sessionID: string
+    messageID: string
+  }
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/session/{sessionID}/message/{messageID}/cancel"
+}
+
+export type SessionCancelQueuedErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+  /**
+   * NotFoundError
+   */
+  404: NotFoundError
+}
+
+export type SessionCancelQueuedError = SessionCancelQueuedErrors[keyof SessionCancelQueuedErrors]
+
+export type SessionCancelQueuedResponses = {
+  /**
+   * Queued message cancellation outcome
+   */
+  200: {
+    outcome: "cancelled" | "running" | "settled" | "missing"
+  }
+}
+
+export type SessionCancelQueuedResponse = SessionCancelQueuedResponses[keyof SessionCancelQueuedResponses]
 
 export type SessionInitData = {
   body?: {
@@ -10878,6 +11296,50 @@ export type SyncHistoryListResponses = {
 }
 
 export type SyncHistoryListResponse = SyncHistoryListResponses[keyof SyncHistoryListResponses]
+
+export type SyncHistoryPageData = {
+  body?: {
+    state: {
+      [key: string]: number
+    }
+    cursor?: string
+  }
+  path?: never
+  query?: {
+    directory?: string
+    workspace?: string
+  }
+  url: "/sync/history/page"
+}
+
+export type SyncHistoryPageErrors = {
+  /**
+   * BadRequest | InvalidRequestError
+   */
+  400: EffectHttpApiErrorBadRequest | InvalidRequestError
+}
+
+export type SyncHistoryPageError = SyncHistoryPageErrors[keyof SyncHistoryPageErrors]
+
+export type SyncHistoryPageResponses = {
+  /**
+   * Bounded sync event page
+   */
+  200: {
+    events: Array<{
+      id: string
+      aggregate_id: string
+      seq: number
+      type: string
+      data: {
+        [key: string]: unknown
+      }
+    }>
+    next: string | null
+  }
+}
+
+export type SyncHistoryPageResponse = SyncHistoryPageResponses[keyof SyncHistoryPageResponses]
 
 export type TuiOpenHelpData = {
   body?: never

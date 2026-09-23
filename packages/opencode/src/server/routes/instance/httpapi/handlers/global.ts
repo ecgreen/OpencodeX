@@ -1,6 +1,7 @@
 import { Config } from "@/config/config"
-import { GlobalBus, subscribeGlobalBus, type GlobalEvent } from "@/bus/global"
+import { GlobalBus, GlobalBusID, subscribeGlobalBus, type GlobalEvent } from "@/bus/global"
 import { EffectBridge } from "@/effect/bridge"
+import { coordinatorKey } from "@opencode-ai/sdk/coordinator"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Installation } from "@/installation"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
@@ -12,18 +13,20 @@ import { HttpServerRequest, HttpServerResponse } from "effect/unstable/http"
 import { HttpApiBuilder } from "effect/unstable/httpapi"
 import * as Sse from "effect/unstable/encoding/Sse"
 import { RootHttpApi } from "../api"
-import { GlobalUpgradeInput } from "../groups/global"
+import { GlobalRestartReadinessQuery, GlobalUpgradeInput } from "../groups/global"
 import { makeGuiBridgeHandlers } from "./gui-bridge"
 import { Database } from "@opencode-ai/core/database/database"
 import { OpencodeXJobTable, OpencodeXSwarmTable } from "@opencode-ai/core/opencodex/sql"
-import {
-  SessionCommandTable,
-  SessionExecutionTable,
-  SessionInteractionTable,
-} from "@opencode-ai/core/session/sql"
-import { and, eq, gt, inArray, notInArray, or } from "drizzle-orm"
+import { SessionCommandTable, SessionExecutionTable, SessionInteractionTable } from "@opencode-ai/core/session/sql"
+import { SessionStatus } from "@/session/status"
+import { SessionID } from "@/session/schema"
+import { and, eq, gt, inArray, isNull, ne, or } from "drizzle-orm"
+import { ensureProcessMetadata } from "@opencode-ai/core/util/opencode-process"
 
 const log = Log.create({ service: "server" })
+
+/** Only work that is executing or actively draining should block redeploy. */
+export const ACTIVE_SWARM_STATUSES = ["queued", "running", "cancelling"] as const
 
 function eventData(data: unknown): Sse.Event {
   return {
@@ -88,53 +91,132 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
     const bridge = yield* EffectBridge.make()
     const guiBridge = yield* makeGuiBridgeHandlers()
     const { db } = yield* Database.Service
+    const status = yield* SessionStatus.Service
+    const processMetadata = ensureProcessMetadata("main")
+    const databaseID = Bun.hash(Database.path()).toString(36)
+    yield* status.recover()
 
-    const health = Effect.fn("GlobalHttpApi.health")(function* () {
+    const activity = Effect.fn("GlobalHttpApi.activity")(function* (excludeSessionID?: typeof SessionID.Type) {
       const now = Date.now()
       const activity = yield* Effect.all(
-        [
-          db
+        {
+          sessionExecutions: db
             .select({ id: SessionExecutionTable.session_id })
             .from(SessionExecutionTable)
             .where(
-              or(
-                eq(SessionExecutionTable.state, "queued"),
-                and(
-                  eq(SessionExecutionTable.state, "running"),
-                  gt(SessionExecutionTable.lease_expires_at, now),
+              and(
+                or(
+                  eq(SessionExecutionTable.state, "queued"),
+                  and(eq(SessionExecutionTable.state, "running"), gt(SessionExecutionTable.lease_expires_at, now)),
                 ),
+                excludeSessionID ? ne(SessionExecutionTable.session_id, excludeSessionID) : undefined,
               ),
             )
             .limit(1)
-            .get(),
-          db
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+          sessionCommands: db
             .select({ id: SessionCommandTable.id })
             .from(SessionCommandTable)
-            .where(inArray(SessionCommandTable.status, ["queued", "running"]))
+            .where(
+              and(
+                inArray(SessionCommandTable.status, ["queued", "running"]),
+                excludeSessionID ? ne(SessionCommandTable.session_id, excludeSessionID) : undefined,
+              ),
+            )
             .limit(1)
-            .get(),
-          db
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+          sessionInteractions: db
             .select({ id: SessionInteractionTable.id })
             .from(SessionInteractionTable)
-            .where(eq(SessionInteractionTable.state, "pending"))
+            .where(
+              and(
+                eq(SessionInteractionTable.state, "pending"),
+                excludeSessionID ? ne(SessionInteractionTable.session_id, excludeSessionID) : undefined,
+              ),
+            )
             .limit(1)
-            .get(),
-          db
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+          jobs: db
             .select({ id: OpencodeXJobTable.id })
             .from(OpencodeXJobTable)
-            .where(inArray(OpencodeXJobTable.status, ["queued", "claimed", "running"]))
+            .where(
+              and(
+                inArray(OpencodeXJobTable.status, ["queued", "claimed", "running"]),
+                excludeSessionID
+                  ? or(isNull(OpencodeXJobTable.session_id), ne(OpencodeXJobTable.session_id, excludeSessionID))
+                  : undefined,
+              ),
+            )
             .limit(1)
-            .get(),
-          db
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+          swarms: db
             .select({ id: OpencodeXSwarmTable.id })
             .from(OpencodeXSwarmTable)
-            .where(notInArray(OpencodeXSwarmTable.status, ["completed", "partially_failed", "failed", "cancelled"]))
+            .where(
+              inArray(OpencodeXSwarmTable.status, ["queued", "running", "cancelling", "approval_needed", "blocked"]),
+            )
             .limit(1)
-            .get(),
-        ].map((query) => query.pipe(Effect.map((row) => row !== undefined), Effect.orDie)),
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+          healthSwarms: db
+            .select({ id: OpencodeXSwarmTable.id })
+            .from(OpencodeXSwarmTable)
+            .where(inArray(OpencodeXSwarmTable.status, ACTIVE_SWARM_STATUSES))
+            .limit(1)
+            .get()
+            .pipe(Effect.map((row) => row !== undefined)),
+        },
         { concurrency: "unbounded" },
       )
-      return { healthy: true as const, version: InstallationVersion, active: activity.some(Boolean) }
+      const { healthSwarms, ...blockers } = activity
+      return {
+        blockers,
+        checkedAt: now,
+        active: Object.values({ ...blockers, swarms: healthSwarms }).some(Boolean),
+      }
+    })
+
+    const restartReadiness = Effect.fn("GlobalHttpApi.restartReadiness")(function* (ctx: {
+      query: typeof GlobalRestartReadinessQuery.Type
+    }) {
+      yield* status.recover()
+      const result = yield* activity(ctx.query.excludeSessionID).pipe(
+        Effect.catch(() =>
+          Effect.succeed({
+            checkedAt: Date.now(),
+            blockers: {
+              sessionExecutions: true,
+              sessionCommands: true,
+              sessionInteractions: true,
+              jobs: true,
+              swarms: true,
+            },
+          }),
+        ),
+      )
+      return {
+        ready: Object.values(result.blockers).every((blocked) => !blocked),
+        checkedAt: result.checkedAt,
+        blockers: result.blockers,
+      }
+    })
+
+    const health = Effect.fn("GlobalHttpApi.health")(function* () {
+      const result = yield* activity().pipe(Effect.orDie)
+      return {
+        healthy: true as const,
+        version: InstallationVersion,
+        active: result.active,
+        processRole: processMetadata.processRole,
+        runID: processMetadata.runID,
+        databaseID,
+        coordinatorKey: coordinatorKey(Database.path()),
+        eventBusID: GlobalBusID,
+      }
     })
 
     const event = Effect.fn("GlobalHttpApi.event")(function* () {
@@ -209,6 +291,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
 
     return handlers
       .handle("health", health)
+      .handle("restartReadiness", restartReadiness)
       .handleRaw("event", event)
       .handle("configGet", configGet)
       .handle("configUpdate", configUpdate)

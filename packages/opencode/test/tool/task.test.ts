@@ -1,4 +1,4 @@
-import { afterEach, describe, expect } from "bun:test"
+import { afterEach, describe, expect, test } from "bun:test"
 import { SessionLegacy } from "@opencode-ai/core/session/legacy"
 import { Database } from "@opencode-ai/core/database/database"
 import { Effect, Exit, Fiber, Layer } from "effect"
@@ -13,7 +13,7 @@ import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { SessionRunState } from "@/session/run-state"
 import { SessionStatus } from "@/session/status"
 
-import { MAX_SWARM_DELEGATION_DEPTH, TaskTool, type TaskPromptOps } from "../../src/tool/task"
+import { MAX_SWARM_DELEGATION_DEPTH, TaskTool, providerFailure, type TaskPromptOps } from "../../src/tool/task"
 import { delegationOutcome, delegationRecord } from "../../src/session/delegation-outcome"
 import { Truncate } from "@/tool/truncate"
 import { ToolRegistry } from "@/tool/registry"
@@ -104,7 +104,11 @@ const seed = Effect.fn("TaskToolTest.seed")(function* (
   return { chat, assistant }
 })
 
-function stubOps(opts?: { onPrompt?: (input: SessionPrompt.PromptInput) => void; text?: string }): TaskPromptOps {
+function stubOps(opts?: {
+  onPrompt?: (input: SessionPrompt.PromptInput) => void
+  onPromptAsync?: (input: SessionPrompt.PromptInput) => void
+  text?: string
+}): TaskPromptOps {
   return {
     cancel: () => Effect.void,
     resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
@@ -112,6 +116,10 @@ function stubOps(opts?: { onPrompt?: (input: SessionPrompt.PromptInput) => void;
       Effect.sync(() => {
         opts?.onPrompt?.(input)
         return reply(input, opts?.text ?? "done")
+      }),
+    promptAsync: (input) =>
+      Effect.sync(() => {
+        opts?.onPromptAsync?.(input)
       }),
   }
 }
@@ -323,6 +331,7 @@ describe("tool.task", () => {
           Effect.sync(() => {
             cancelled.resolve(sessionID)
           }),
+        promptAsync: () => Effect.void,
         resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
         prompt: (input) =>
           Effect.promise(() => {
@@ -375,6 +384,7 @@ describe("tool.task", () => {
           Effect.sync(() => {
             cancelled.resolve(sessionID)
           }),
+        promptAsync: () => Effect.void,
         resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
         prompt: (input) =>
           Effect.sync(() => {
@@ -611,7 +621,9 @@ describe("tool.task", () => {
       yield* database.db
         .insert(ProjectTable)
         .values({ id: ProjectV2.ID.make("prj_task_test"), worktree: "/tmp", sandboxes: [] })
-      yield* database.db.insert(OpencodeXProjectTable).values({ id: "opx_task_test", project_id: ProjectV2.ID.make("prj_task_test") })
+      yield* database.db
+        .insert(OpencodeXProjectTable)
+        .values({ id: "opx_task_test", project_id: ProjectV2.ID.make("prj_task_test") })
       yield* database.db.insert(OpencodeXSwarmTable).values({
         id: "swm_task_test",
         opencodex_project_id: "opx_task_test",
@@ -621,7 +633,14 @@ describe("tool.task", () => {
         source: "manual",
       })
       yield* database.db.insert(OpencodeXSwarmRoleTable).values([
-        { id: "role_orch", swarm_id: "swm_task_test", name: "Orchestrator", status: "running", instructions: "", sort_order: 0 },
+        {
+          id: "role_orch",
+          swarm_id: "swm_task_test",
+          name: "Orchestrator",
+          status: "running",
+          instructions: "",
+          sort_order: 0,
+        },
         {
           id: "role_eng",
           swarm_id: "swm_task_test",
@@ -820,6 +839,43 @@ describe("tool.task", () => {
     }),
   )
 
+  test("normalizes structured terminal provider failures without retaining credentials", () => {
+    const failure = providerFailure(
+      {
+        name: "APIError",
+        data: {
+          message: "Monthly quota exhausted; authorization=Bearer super-secret",
+          statusCode: 429,
+          retryAfterMs: 1_000,
+          metadata: { code: "insufficient_quota", requestId: "req_123" },
+        },
+      },
+      { providerID: "test", modelID: "test-model" },
+    )
+
+    expect(failure?.message).toContain("Provider test/test-model")
+    expect(failure?.message).toContain("code=insufficient_quota")
+    expect(failure?.message).toContain("status=429")
+    expect(failure?.message).toContain("requestId=req_123")
+    expect(failure?.message).toContain("[redacted]")
+    expect(failure?.message).not.toContain("super-secret")
+    expect(failure?.retryAt).toBeGreaterThan(Date.now())
+  })
+
+  test("normalizes status-only quota and authentication failures without retry metadata", () => {
+    const model = { providerID: "test", modelID: "test-model" }
+    const quota = providerFailure({ data: { statusCode: 429 } }, model)
+
+    expect(quota).toMatchObject({ message: "Provider test/test-model (status=429): request failed" })
+    expect(quota?.retryAt).toBeUndefined()
+
+    for (const statusCode of [401, 403]) {
+      expect(providerFailure({ data: { statusCode } }, model)?.message).toContain(`status=${statusCode}`)
+    }
+
+    expect(providerFailure({ data: { statusCode: 500 } }, model)).toBeUndefined()
+  })
+
   it.instance("labels an empty report instead of returning an empty string", () =>
     Effect.gen(function* () {
       const { chat, assistant } = yield* seed()
@@ -926,9 +982,100 @@ describe("tool.task", () => {
     }),
   )
 
+  background.instance("persists recovery metadata for a running background task", () =>
+    Effect.gen(function* () {
+      const sessions = yield* Session.Service
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const result = yield* def.execute(
+        {
+          description: "inspect cache key",
+          prompt: "look into the cache key path",
+          subagent_type: "general",
+          background: true,
+        },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          directory: chat.directory,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: { promptOps: { ...stubOps(), prompt: () => Effect.never } },
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        },
+      )
+
+      const record = delegationRecord((yield* sessions.get(SessionID.make(result.metadata.sessionId))).metadata)
+      expect(record).toMatchObject({
+        runID: result.metadata.runID,
+        parentSessionID: chat.id,
+        parentMessageID: assistant.id,
+        background: true,
+        role: "general",
+        title: "inspect cache key",
+        mode: "background",
+      })
+      expect(record?.ownerID).toMatch(new RegExp(`^local:${process.pid}:.+?:${record?.runID}$`))
+      expect(record?.childMessageID).toBeTruthy()
+    }),
+  )
+
+  background.instance("exposes and clears parent background jobs as a child runs and settles", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const status = yield* SessionStatus.Service
+      const started = defer<void>()
+      const { chat, assistant } = yield* seed()
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const result = yield* def.execute(
+        { description: "inspect cache key", prompt: "look into it", subagent_type: "general", background: true },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          directory: chat.directory,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: {
+            promptOps: {
+              ...stubOps(),
+              prompt: (input: SessionPrompt.PromptInput) =>
+                Effect.promise(() => started.promise).pipe(Effect.map(() => reply(input, "done"))),
+            },
+          },
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        },
+      )
+
+      expect(yield* status.get(chat.id)).toMatchObject({
+        type: "idle",
+        background: { running: true, jobs: [{ role: "general", title: "inspect cache key" }] },
+      })
+      expect((yield* status.list()).get(chat.id)).toMatchObject({
+        type: "idle",
+        background: { running: true, jobs: [{ role: "general", title: "inspect cache key" }] },
+      })
+
+      started.resolve()
+      expect((yield* jobs.wait({ id: result.metadata.sessionId, timeout: 1_000 })).info?.status).toBe("completed")
+
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect((yield* status.list()).has(chat.id)).toBe(false)
+    }),
+  )
+
   background.instance("background tasks complete through the background job service", () =>
     Effect.gen(function* () {
       const jobs = yield* BackgroundJob.Service
+      const prompts: SessionPrompt.PromptInput[] = []
+      const reports: SessionPrompt.PromptInput[] = []
       const { chat, assistant } = yield* seed()
       const tool = yield* TaskTool
       const def = yield* tool.init()
@@ -946,7 +1093,13 @@ describe("tool.task", () => {
           directory: chat.directory,
           agent: "build",
           abort: new AbortController().signal,
-          extra: { promptOps: stubOps({ text: "background done" }) },
+          extra: {
+            promptOps: stubOps({
+              text: "background done",
+              onPrompt: (input) => prompts.push(input),
+              onPromptAsync: (input) => reports.push(input),
+            }),
+          },
           messages: [],
           metadata: () => Effect.void,
           ask: () => Effect.void,
@@ -957,6 +1110,77 @@ describe("tool.task", () => {
       expect(waited.timedOut).toBe(false)
       expect(waited.info?.status).toBe("completed")
       expect(waited.info?.output).toBe("background done")
+
+      // The report that wakes the parent is a synthetic-only user message; the
+      // prompt loop only answers it because of this tag (2026-09-03: without
+      // it every background subagent finished and nobody read the result).
+      //
+      // It must arrive as a durable, deferred command (promptAsync), never a
+      // live prompt: a live prompt only joins the running turn, and when that
+      // turn dies mid-stream (2026-09-05, ses_f97ad488: 15-minute hang →
+      // ECONNRESET) nothing re-reads the report and no command row exists
+      // for the recovery sweep to find (#38 Task 13).
+      expect(prompts.find((input) => input.sessionID === chat.id)).toBeUndefined()
+      const report = reports.find((input) => input.sessionID === chat.id)
+      expect(report).toBeDefined()
+      expect(report?.delivery).toBe("deferred")
+      expect(report?.messageID).toMatch(/^msg_task_report_/)
+      const part = report?.parts[0]
+      expect(part?.type).toBe("text")
+      if (part?.type === "text") {
+        expect(part.synthetic).toBe(true)
+        expect(part.metadata).toMatchObject({ task_report: true })
+        expect(part.text).toContain('state="completed"')
+      }
+    }),
+  )
+
+  background.instance("reports a returned child as monitoring while its external job runs", () =>
+    Effect.gen(function* () {
+      const jobs = yield* BackgroundJob.Service
+      const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
+      const { chat, assistant } = yield* seed()
+      const child = yield* sessions.create({ parentID: chat.id, title: "delegated child" })
+      yield* jobs.start({
+        id: "job_external",
+        type: "external",
+        metadata: { parentSessionId: child.id },
+        run: Effect.never,
+      })
+      const tool = yield* TaskTool
+      const def = yield* tool.init()
+
+      const result = yield* def.execute(
+        {
+          description: "inspect bug",
+          prompt: "look into the cache key path",
+          subagent_type: "general",
+          task_id: child.id,
+        },
+        {
+          sessionID: chat.id,
+          messageID: assistant.id,
+          directory: chat.directory,
+          agent: "build",
+          abort: new AbortController().signal,
+          extra: { promptOps: stubOps({ text: "local work returned" }) },
+          messages: [],
+          metadata: () => Effect.void,
+          ask: () => Effect.void,
+        },
+      )
+
+      expect(result.output).toContain('state="monitoring"')
+      expect(result.output).toContain('monitor_id="job_external"')
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(yield* status.get(child.id)).toMatchObject({ type: "monitoring", monitorID: "job_external" })
+      expect(delegationRecord((yield* sessions.get(child.id)).metadata)).toMatchObject({
+        phase: "monitoring",
+        monitorID: "job_external",
+        monitorChildSessionID: child.id,
+      })
+      yield* jobs.cancel("job_external")
     }),
   )
 
@@ -1186,10 +1410,50 @@ describe("tool.task", () => {
     }),
   )
 
-  it.instance("execute stamps the child with a failed delegation outcome on subagent error", () =>
+  it.instance("keeps child activity separate from the parent's local execution", () =>
+    Effect.gen(function* () {
+      const { chat } = yield* seed()
+      const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
+      const runState = yield* SessionRunState.Service
+      const child = yield* sessions.create({ parentID: chat.id, title: "Active child" })
+
+      yield* status.set(child.id, { type: "busy" })
+      expect(yield* status.get(child.id)).toEqual({ type: "busy" })
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      yield* runState.assertNotBusy(chat.id)
+
+      yield* status.set(child.id, {
+        type: "monitoring",
+        childSessionID: child.id,
+        monitorID: "job_external",
+        since: 100,
+        checkAfter: 200,
+      })
+      expect(yield* status.get(child.id)).toEqual({
+        type: "monitoring",
+        childSessionID: child.id,
+        monitorID: "job_external",
+        since: 100,
+        checkAfter: 200,
+      })
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      yield* runState.assertNotBusy(chat.id)
+      expect(
+        yield* status.settleMonitoring({ sessionID: child.id, monitorID: "stale", status: { type: "idle" } }),
+      ).toBe(false)
+      expect(
+        yield* status.settleMonitoring({ sessionID: child.id, monitorID: "job_external", status: { type: "idle" } }),
+      ).toBe(true)
+      expect(yield* status.get(child.id)).toEqual({ type: "idle" })
+    }),
+  )
+
+  it.instance("blocks the parent on a status-only quota failure without marking its local execution busy", () =>
     Effect.gen(function* () {
       const { chat, assistant } = yield* seed()
       const sessions = yield* Session.Service
+      const status = yield* SessionStatus.Service
       const tool = yield* TaskTool
       const def = yield* tool.init()
       // The subagent's turn completes, but the assistant message carries an
@@ -1201,11 +1465,21 @@ describe("tool.task", () => {
             const message = reply(input, "partial output")
             return {
               ...message,
-              info: { ...message.info, error: { name: "UnknownError", data: { message: "boom" } } },
+              info: {
+                ...message.info,
+                error: {
+                  name: "APIError",
+                  data: {
+                    statusCode: 429,
+                    isRetryable: false,
+                  },
+                },
+              },
             } as SessionLegacy.WithParts
           }),
       }
 
+      yield* status.set(chat.id, { type: "busy" })
       const result = yield* def.execute(
         { description: "do work", prompt: "do it", subagent_type: "general" },
         {
@@ -1222,7 +1496,23 @@ describe("tool.task", () => {
       )
 
       const child = yield* sessions.get(SessionID.make(result.metadata.sessionId))
+      const parent = yield* sessions.get(chat.id)
       expect(delegationOutcome(child.metadata)).toBe("errored")
+      expect(delegationRecord(child.metadata)?.error).toContain("status=429")
+      expect(delegationRecord(child.metadata)?.error).toContain("request failed")
+      expect(JSON.stringify(parent.metadata)).toContain("status=429")
+      expect(yield* status.get(chat.id)).toMatchObject({
+        type: "blocked",
+        childSessionID: child.id,
+        attemptedModels: ["test/test-model"],
+        error: expect.stringContaining("request failed"),
+      })
+      yield* status.set(chat.id, { type: "busy" })
+      yield* status.set(chat.id, { type: "idle" })
+      const cleared = yield* sessions.get(chat.id)
+      expect(yield* status.get(chat.id)).toEqual({ type: "idle" })
+      expect(JSON.stringify(cleared.metadata)).toContain("status=429")
+      yield* (yield* SessionRunState.Service).assertNotBusy(chat.id)
       // The stamp must ride alongside the swarm bookkeeping, never replace it.
       expect(result.output).toContain("failed")
     }),
@@ -1251,13 +1541,9 @@ describe("tool.task", () => {
         )
 
       const first = yield* exec()
-      const firstRecord = delegationRecord(
-        (yield* sessions.get(SessionID.make(first.metadata.sessionId))).metadata,
-      )
+      const firstRecord = delegationRecord((yield* sessions.get(SessionID.make(first.metadata.sessionId))).metadata)
       const second = yield* exec(first.metadata.sessionId)
-      const secondRecord = delegationRecord(
-        (yield* sessions.get(SessionID.make(second.metadata.sessionId))).metadata,
-      )
+      const secondRecord = delegationRecord((yield* sessions.get(SessionID.make(second.metadata.sessionId))).metadata)
 
       expect(second.metadata.sessionId).toBe(first.metadata.sessionId)
       expect(firstRecord).toMatchObject({ attempt: 1, phase: "settled", outcome: "completed" })
@@ -1282,6 +1568,7 @@ describe("tool.task", () => {
           Effect.sync(() => {
             cancelled.resolve(sessionID)
           }),
+        promptAsync: () => Effect.void,
         resolvePromptParts: (template) => Effect.succeed([{ type: "text" as const, text: template }]),
         prompt: (input) =>
           Effect.promise(() => {
@@ -1365,15 +1652,15 @@ describe("tool.task", () => {
       const def = yield* tool.init()
       const notifications: string[] = []
       // The child's turn returns an assistant-level error; the parent's
-      // notification prompt succeeds so the wording can be observed.
+      // notification is queued (promptAsync) so the wording can be observed.
       const promptOps: TaskPromptOps = {
         ...stubOps(),
+        promptAsync: (input) =>
+          Effect.sync(() => {
+            for (const part of input.parts) if (part.type === "text") notifications.push(part.text)
+          }),
         prompt: (input) =>
           Effect.sync(() => {
-            if (input.sessionID === chat.id) {
-              for (const part of input.parts) if (part.type === "text") notifications.push(part.text)
-              return reply(input, "noted")
-            }
             const base = reply(input, "partial output")
             return {
               ...base,

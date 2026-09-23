@@ -1,6 +1,6 @@
 import { Image } from "@/image/image"
 import { SessionLegacy } from "@opencode-ai/core/session/legacy"
-import { Cause, Deferred, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
+import { Cause, Deferred, Duration, Effect, Exit, Layer, Context, Scope, Schema } from "effect"
 import * as Stream from "effect/Stream"
 import { Agent } from "@/agent/agent"
 import { Config } from "@/config/config"
@@ -17,6 +17,7 @@ import { SessionRetry } from "./retry"
 import { SessionStatus } from "./status"
 import { SessionSummary } from "./summary"
 import type { Provider } from "@/provider/provider"
+import { ProviderError } from "@/provider/error"
 import { Question } from "@/question"
 import { errorMessage } from "@/util/error"
 import * as Log from "@opencode-ai/core/util/log"
@@ -26,6 +27,18 @@ import { Database } from "@opencode-ai/core/database/database"
 import { Usage, type LLMEvent } from "@opencode-ai/llm"
 
 const DOOM_LOOP_THRESHOLD = 3
+/**
+ * A provider stream can stall mid-turn and never close: the socket stays open
+ * with no further events until something else resets it, which strands the turn
+ * in `busy` for as long as that takes. `abortSignal` covers user cancellation
+ * and the provider header timeout only covers the response headers, so nothing
+ * bounds the gap *between* stream events. Override with
+ * `experimental.stream_idle_timeout`.
+ */
+const STREAM_IDLE_TIMEOUT = 300_000
+// A local tool pauses the idle watchdog, but not without bound: the default
+// in-flight ceiling is this multiple of the idle timeout (30 min at 300s).
+const TOOL_INFLIGHT_MULTIPLIER = 6
 const log = Log.create({ service: "session.processor" })
 
 export type Result = "compact" | "stop" | "continue"
@@ -70,6 +83,15 @@ type ToolCall = {
   sessionID: SessionLegacy.ToolPart["sessionID"]
   done: Deferred.Deferred<void>
   inputEnded: boolean
+  /**
+   * Set from the `tool-call` event until the matching `tool-result` or
+   * `tool-error` settles it. With the AI SDK a local tool executes inside
+   * the stream loop, so the provider is legitimately silent for the whole
+   * execution; the idle watchdog must not count that silence against the
+   * provider. `since` is the wall-clock start the in-flight ceiling is
+   * measured from; part metadata updates never reset it.
+   */
+  executing?: { tool: string; since: number }
 }
 
 interface ProcessorContext extends Input {
@@ -121,6 +143,9 @@ export const layer = Layer.effect(
         reasoningMap: {},
       }
       let aborted = false
+      // The tools handed to the current stream; only one the runtime will
+      // execute locally (has `execute`) can hold the idle clock.
+      let tools: LLM.StreamInput["tools"] = {}
       const slog = log.clone().tag("session.id", input.sessionID).tag("messageID", input.assistantMessage.id)
 
       const parse = (e: unknown) =>
@@ -258,25 +283,47 @@ export const layer = Layer.effect(
           }
           return { call: ctx.toolcalls[input.id], part }
         }
-        const part = yield* session.updatePart({
-          id: PartID.ascending(),
-          messageID: ctx.assistantMessage.id,
-          sessionID: ctx.assistantMessage.sessionID,
-          type: "tool",
-          tool: input.name,
-          callID: input.id,
-          state: { status: "pending", input: {}, raw: "" },
-          metadata: input.providerExecuted ? { providerExecuted: true } : undefined,
-        } satisfies SessionLegacy.ToolPart)
-        ctx.toolcalls[input.id] = {
-          done: yield* Deferred.make<void>(),
-          partID: part.id,
-          messageID: part.messageID,
-          sessionID: part.sessionID,
-          inputEnded: false,
-        }
-        return { call: ctx.toolcalls[input.id], part }
+        // Persist the pending part and register the call as one step: an
+        // interrupt landing between them (the part is published before
+        // `updatePart` returns) leaves a `pending` part that cleanup never
+        // marks aborted, because cleanup only walks `toolcalls`.
+        return yield* Effect.gen(function* () {
+          const part = yield* session.updatePart({
+            id: PartID.ascending(),
+            messageID: ctx.assistantMessage.id,
+            sessionID: ctx.assistantMessage.sessionID,
+            type: "tool",
+            tool: input.name,
+            callID: input.id,
+            state: { status: "pending", input: {}, raw: "" },
+            metadata: input.providerExecuted ? { providerExecuted: true } : undefined,
+          } satisfies SessionLegacy.ToolPart)
+          ctx.toolcalls[input.id] = {
+            done: yield* Deferred.make<void>(),
+            partID: part.id,
+            messageID: part.messageID,
+            sessionID: part.sessionID,
+            inputEnded: false,
+          }
+          return { call: ctx.toolcalls[input.id], part }
+        }).pipe(Effect.uninterruptible)
       })
+
+      const setExecuting = (toolCallID: string, executing: ToolCall["executing"]) => {
+        const call = ctx.toolcalls[toolCallID]
+        if (call) ctx.toolcalls[toolCallID] = { ...call, executing }
+      }
+
+      // The in-flight tool that has run longest: it is the one whose ceiling
+      // fires first, and the one the stated reason must name.
+      const toolInFlight = () => {
+        let match: { callID: string; tool: string; since: number } | undefined
+        for (const [callID, call] of Object.entries(ctx.toolcalls)) {
+          if (!call.executing) continue
+          if (!match || call.executing.since < match.since) match = { callID, ...call.executing }
+        }
+        return match
+      }
 
       const isFilePart = (value: unknown): value is SessionLegacy.FilePart => Schema.is(SessionLegacy.FilePart)(value)
 
@@ -303,10 +350,11 @@ export const layer = Layer.effect(
 
       const toolInput = (value: unknown): Record<string, any> => (isRecord(value) ? value : { value })
 
-      const handleEvent = Effect.fnUntraced(function* (value: StreamEvent) {
+      const handleEvent = Effect.fnUntraced(function* (value: StreamEvent, markReplayUnsafe: () => void) {
         switch (value.type) {
           case "reasoning-start":
             if (value.id in ctx.reasoningMap) return
+            markReplayUnsafe()
             ctx.reasoningMap[value.id] = {
               id: PartID.ascending(),
               messageID: ctx.assistantMessage.id,
@@ -344,6 +392,7 @@ export const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            markReplayUnsafe()
             yield* ensureToolCall(value)
             return
 
@@ -353,6 +402,7 @@ export const layer = Layer.effect(
             return
 
           case "tool-input-end": {
+            markReplayUnsafe()
             const toolCall = yield* ensureToolCall(value)
             ctx.toolcalls[value.id] = { ...toolCall.call, inputEnded: true }
             return
@@ -362,10 +412,19 @@ export const layer = Layer.effect(
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.name}`)
             }
+            markReplayUnsafe()
             const toolCall = yield* ensureToolCall(value)
             const input = toolInput(value.input)
             if (!toolCall.call.inputEnded) {
             }
+            // A provider-executed tool, or one with no local handler, runs
+            // nowhere in this loop: any silence after it is the provider's.
+            setExecuting(
+              value.id,
+              !value.providerExecuted && typeof tools[value.name]?.execute === "function"
+                ? { tool: value.name, since: Date.now() }
+                : undefined,
+            )
             yield* updateToolCall(value.id, (match) => ({
               ...match,
               tool: value.name,
@@ -413,7 +472,9 @@ export const layer = Layer.effect(
           }
 
           case "tool-result": {
+            markReplayUnsafe()
             yield* readToolCall(value.id)
+            setExecuting(value.id, undefined)
             const rawOutput = toolResultOutput(value)
             const normalized = yield* Effect.forEach(rawOutput.attachments ?? [], (attachment) =>
               attachment.mime.startsWith("image/")
@@ -441,7 +502,9 @@ export const layer = Layer.effect(
           }
 
           case "tool-error": {
+            markReplayUnsafe()
             yield* readToolCall(value.id)
+            setExecuting(value.id, undefined)
             yield* failToolCall(value.id, value.error ?? new Error(value.message))
             return
           }
@@ -461,6 +524,7 @@ export const layer = Layer.effect(
             return
 
           case "step-finish": {
+            markReplayUnsafe()
             const completedSnapshot = yield* snapshot.track()
             yield* Effect.forEach(Object.keys(ctx.reasoningMap), finishReasoning)
             const usage = Session.getUsage({
@@ -512,6 +576,7 @@ export const layer = Layer.effect(
           }
 
           case "text-start":
+            markReplayUnsafe()
             ctx.currentText = {
               id: PartID.ascending(),
               messageID: ctx.assistantMessage.id,
@@ -642,17 +707,93 @@ export const layer = Layer.effect(
       const process = Effect.fn("SessionProcessor.process")(function* (streamInput: LLM.StreamInput) {
         slog.info("process")
         ctx.needsCompaction = false
-        ctx.shouldBreak = (yield* config.get()).experimental?.continue_loop_on_deny !== true
+        const cfg = yield* config.get()
+        ctx.shouldBreak = cfg.experimental?.continue_loop_on_deny !== true
+        const idleTimeout = cfg.experimental?.stream_idle_timeout ?? STREAM_IDLE_TIMEOUT
+        const inflightTimeout = cfg.experimental?.tool_inflight_timeout ?? idleTimeout * TOOL_INFLIGHT_MULTIPLIER
+        tools = streamInput.tools
+        // Sticky per attempt: once the provider has emitted anything a replay
+        // could duplicate (reasoning, a tool event, step-finish, text), an
+        // idle timeout on this attempt must fail the turn rather than retry.
+        let replayUnsafe = false
 
         return yield* Effect.gen(function* () {
           yield* Effect.gen(function* () {
+            replayUnsafe = false
             ctx.currentText = undefined
             ctx.reasoningMap = {}
             yield* status.set(ctx.sessionID, { type: "busy" })
             const stream = llm.stream(streamInput)
 
             yield* stream.pipe(
-              Stream.tap((event) => handleEvent(event)),
+              // Time the pull itself rather than wrapping the stream in
+              // `Stream.timeoutOrElse`: that combinator is built on
+              // `Channel.merge`, which pulls the provider in its own fiber and
+              // buffers ahead of the consumer. That drops the backpressure
+              // `handleEvent` depends on - a tool can start executing and publish
+              // running metadata before its `tool-call` event has been handled,
+              // and `updateToolCall` silently discards updates for a tool call it
+              // has not registered yet. Timing the pull keeps pull-then-handle
+              // sequential in one fiber, and only measures time actually spent
+              // waiting on the provider (not time spent handling an event).
+              //
+              // That same sequencing is what lets the clock pause for a tool:
+              // a `tool-call` has been fully handled (and flagged executing)
+              // before the pull that waits on its `tool-result` starts, so the
+              // decision to time a pull is made against up-to-date state. A
+              // local tool executes inside the stream loop and the provider
+              // is silent until it returns, which is not a hung stream - a
+              // foreground `task` delegation routinely runs past the bound.
+              // Pulls with no local tool in flight keep the full bound.
+              //
+              // The pause is itself bounded: a tool that never settles must
+              // not hang the turn forever. While a tool is in flight the pull
+              // is timed against the in-flight ceiling, wall-clock from that
+              // tool's `tool-call`, and firing it fails the turn naming the
+              // tool. The idle clock resumes on `tool-result`/`tool-error`.
+              (self) =>
+                Stream.transformPull(self, (pull) =>
+                  Effect.succeed(
+                    Effect.suspend(() => {
+                      const inflight = toolInFlight()
+                      if (!inflight) {
+                        return pull.pipe(
+                          Effect.timeoutOrElse({
+                            duration: Duration.millis(idleTimeout),
+                            orElse: () =>
+                              Effect.gen(function* () {
+                                slog.error("stream idle timeout", { timeoutMs: idleTimeout })
+                                return yield* Effect.fail(new ProviderError.StreamIdleTimeoutError(idleTimeout))
+                              }),
+                          }),
+                        )
+                      }
+                      const remaining = Math.max(0, inflight.since + inflightTimeout - Date.now())
+                      return pull.pipe(
+                        Effect.timeoutOrElse({
+                          duration: Duration.millis(remaining),
+                          orElse: () =>
+                            Effect.gen(function* () {
+                              slog.error("tool inflight timeout", {
+                                tool: inflight.tool,
+                                callID: inflight.callID,
+                                timeoutMs: inflightTimeout,
+                                elapsedMs: Date.now() - inflight.since,
+                              })
+                              return yield* Effect.fail(
+                                new ProviderError.ToolInflightTimeoutError(
+                                  inflight.tool,
+                                  inflight.callID,
+                                  inflightTimeout,
+                                ),
+                              )
+                            }),
+                        }),
+                      )
+                    }),
+                  ),
+                ),
+              Stream.tap((event) => handleEvent(event, () => (replayUnsafe = true))),
               Stream.takeUntil(() => ctx.needsCompaction),
               Stream.runDrain,
             )
@@ -672,6 +813,9 @@ export const layer = Layer.effect(
             Effect.retry(
               SessionRetry.policy({
                 parse,
+                // Retrying a stream after text or a tool call risks duplicate
+                // user-visible output and duplicate side effects.
+                canRetry: () => !replayUnsafe && !ctx.currentText && Object.keys(ctx.toolcalls).length === 0,
                 set: (info) =>
                   status.set(ctx.sessionID, {
                     type: "retry",

@@ -1,5 +1,6 @@
 import path from "path"
-import { Context, Duration, Effect, Layer, Option, Schedule, Schema } from "effect"
+import { randomUUID } from "crypto"
+import { Context, Duration, Effect, Layer, Option, Ref, Schedule, Schema, Semaphore } from "effect"
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/unstable/http"
 import { Global } from "./global"
 import { Flag } from "./flag/flag"
@@ -106,6 +107,11 @@ export const Provider = Schema.Struct({
 
 export type Provider = Schema.Schema.Type<typeof Provider>
 
+export const Catalog = Schema.declare<Record<string, Provider>>(
+  (value): value is Record<string, Provider> => typeof value === "object" && value !== null && !Array.isArray(value),
+)
+export type Catalog = Schema.Schema.Type<typeof Catalog>
+
 export const Event = {
   Refreshed: EventV2.define({
     type: "models-dev.refreshed",
@@ -142,8 +148,37 @@ export const layer = Layer.effect(
       Global.Path.cache,
       source === "https://models.dev" ? "models.json" : `models-${Hash.fast(source)}.json`,
     )
+    const catalogPath = Flag.OPENCODE_MODELS_PATH ?? filepath
     const ttl = Duration.minutes(5)
     const lockKey = `models-dev:${filepath}`
+
+    const RACY_STAT_WINDOW_MS = 5_000
+    const loadedVersion = yield* Ref.make<string | undefined>(undefined)
+    // mtime+size of the catalog file the cache was loaded from, and when it
+    // was adopted. get() uses these as its per-call freshness probe: a stat is
+    // microseconds, while the full readCatalog (multi-MB readFile + JSON
+    // decode + hash) it used to run per call sits on the prompt hot path
+    // behind refreshLock.
+    //
+    // The probe is trusted only for files whose mtime predates adoption by
+    // more than RACY_STAT_WINDOW_MS - git's "racy clean" rule. A same-length
+    // rewrite can reuse an mtime on coarse-granularity filesystems, so a stat
+    // match near the adoption instant proves nothing and falls through to the
+    // content hash; models.test.ts pins exactly that adversarial case.
+    const loadedStat = yield* Ref.make<{ key: string; adoptedAt: number } | undefined>(undefined)
+    const refreshLock = Semaphore.makeUnsafe(1)
+
+    const catalogStatKey = Effect.fnUntraced(function* () {
+      const stat = yield* fs.stat(catalogPath).pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (!stat) return undefined
+      const mtimeMs = Option.getOrElse(stat.mtime, () => new Date(0)).getTime()
+      return { key: `${mtimeMs}:${String(stat.size)}`, mtimeMs }
+    })
+
+    const adoptStat = Effect.fnUntraced(function* () {
+      const stat = yield* catalogStatKey()
+      yield* Ref.set(loadedStat, stat ? { key: stat.key, adoptedAt: Date.now() } : undefined)
+    })
 
     const fresh = Effect.fnUntraced(function* () {
       const stat = yield* fs.stat(filepath).pipe(Effect.catch(() => Effect.succeed(undefined)))
@@ -161,10 +196,24 @@ export const layer = Layer.effect(
       )
     })
 
-    const loadFromDisk = fs.readJson(Flag.OPENCODE_MODELS_PATH ?? filepath).pipe(
-      Effect.catch(() => Effect.succeed(undefined)),
-      Effect.map((v) => v as Record<string, Provider> | undefined),
-    )
+    const readCatalog = Effect.fn("ModelsDev.readCatalog")(function* () {
+      const bytes = yield* fs.readFile(catalogPath)
+      return yield* Effect.try({
+        try: () => ({
+          value: Schema.decodeUnknownSync(Schema.fromJsonString(Catalog))(new TextDecoder().decode(bytes)),
+          version: Hash.fast(Buffer.from(bytes)),
+        }),
+        catch: (cause) => new Error("Failed to parse models catalog", { cause }),
+      })
+    })
+
+    const loadFromDisk = Effect.gen(function* () {
+      const catalog = yield* readCatalog().pipe(Effect.catch(() => Effect.succeed(undefined)))
+      if (!catalog) return undefined
+      yield* Ref.set(loadedVersion, catalog.version)
+      yield* adoptStat()
+      return catalog.value
+    })
 
     const loadSnapshot = Effect.sync(() =>
       typeof OPENCODE_MODELS_DEV === "undefined" ? undefined : OPENCODE_MODELS_DEV,
@@ -172,7 +221,9 @@ export const layer = Layer.effect(
 
     const fetchAndWrite = Effect.fn("ModelsDev.fetchAndWrite")(function* () {
       const text = yield* fetchApi()
-      yield* fs.writeWithDirs(filepath, text)
+      const tempPath = `${filepath}.${randomUUID()}.tmp`
+      yield* fs.writeWithDirs(tempPath, text)
+      yield* fs.rename(tempPath, filepath).pipe(Effect.ensuring(fs.remove(tempPath).pipe(Effect.ignore)))
       return text
     })
 
@@ -189,12 +240,35 @@ export const layer = Layer.effect(
           return yield* fetchAndWrite()
         }),
       )
-      return JSON.parse(text) as Record<string, Provider>
+      yield* Ref.set(loadedVersion, Hash.fast(Buffer.from(text)))
+      yield* adoptStat()
+      return Schema.decodeUnknownSync(Schema.fromJsonString(Catalog))(text)
     }).pipe(Effect.withSpan("ModelsDev.populate"), Effect.orDie)
 
     const [cachedGet, invalidate] = yield* Effect.cachedInvalidateWithTTL(populate, Duration.infinity)
 
-    const get = (): Effect.Effect<Record<string, Provider>> => cachedGet
+    const get = Effect.fn("ModelsDev.get")(() =>
+      refreshLock.withPermit(
+        Effect.gen(function* () {
+          const cached = yield* cachedGet
+          const stat = yield* catalogStatKey()
+          const adopted = yield* Ref.get(loadedStat)
+          if (stat && adopted && stat.key === adopted.key && stat.mtimeMs + RACY_STAT_WINDOW_MS < adopted.adoptedAt)
+            return cached
+          const catalog = yield* readCatalog().pipe(Effect.catch(() => Effect.succeed(undefined)))
+          if (!catalog || catalog.version === (yield* Ref.get(loadedVersion))) {
+            // Touched but not changed (or unreadable): remember the new stat so
+            // the next call can be a pure stat hit again.
+            if (catalog) yield* adoptStat()
+            return cached
+          }
+          yield* invalidate
+          const next = yield* cachedGet
+          yield* events.publish(Event.Refreshed, {})
+          return next
+        }),
+      ),
+    )
 
     const refresh = Effect.fn("ModelsDev.refresh")(function* (force = false) {
       if (!force && (yield* fresh())) return

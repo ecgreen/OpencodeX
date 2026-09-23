@@ -1,5 +1,5 @@
 import { describe, expect, beforeAll, beforeEach, afterAll } from "bun:test"
-import { Effect, Layer, Ref } from "effect"
+import { Effect, Layer, Ref, Schema } from "effect"
 import { HttpClient, HttpClientResponse } from "effect/unstable/http"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -91,22 +91,24 @@ const buildLayer = (state: Ref.Ref<MockState>) =>
   // and Effect.provide uses a process-global MemoMap by default — without fresh,
   // every test would reuse the cachedInvalidateWithTTL state from the first run.
   Layer.fresh(ModelsDev.layer).pipe(
+    Layer.provideMerge(EventV2.defaultLayer),
     Layer.provide(Layer.succeed(HttpClient.HttpClient, makeMockClient(state))),
     Layer.provide(AppFileSystem.defaultLayer),
-    Layer.provide(EventV2.defaultLayer),
   )
 
-const writeCache = (data: object, mtimeMs?: number) =>
+const writeCache = (data: object, mtimeMs?: number) => writeCacheText(JSON.stringify(data), mtimeMs)
+
+const writeCacheText = (text: string, mtimeMs?: number) =>
   Effect.promise(async () => {
     await mkdir(Global.Path.cache, { recursive: true })
-    await writeFile(cacheFile, JSON.stringify(data))
+    await writeFile(cacheFile, text)
     if (mtimeMs !== undefined) {
       const t = mtimeMs / 1000
       await utimes(cacheFile, t, t)
     }
   })
 
-const provided = <A, E>(state: Ref.Ref<MockState>, eff: Effect.Effect<A, E, ModelsDev.Service>) =>
+const provided = <A, E>(state: Ref.Ref<MockState>, eff: Effect.Effect<A, E, ModelsDev.Service | EventV2.Service>) =>
   eff.pipe(Effect.provide(buildLayer(state)))
 
 beforeEach(async () => {
@@ -168,23 +170,141 @@ describe("ModelsDev Service", () => {
     }),
   )
 
-  it.live("get() caches across calls (later disk writes are ignored until invalidate)", () =>
+  it.live("get() trusts a clean stat and never re-reads an unchanged old file", () =>
     Effect.gen(function* () {
-      yield* writeCache(fixture)
+      // File mtime well outside the racy window relative to adoption.
+      const mtimeMs = Date.now() - 60_000
+      yield* writeCache(fixture, mtimeMs)
       const state = yield* Ref.make(initialState)
-      const first = yield* provided(
+      const result = yield* provided(
         state,
         Effect.gen(function* () {
           const svc = yield* ModelsDev.Service
           const a = yield* svc.get()
-          // mutate disk between calls — cache should mask the change
-          yield* writeCache(fixture2)
+          // Corrupt the file WITHOUT changing size or mtime. If get() were
+          // still reading per call, this would surface; the racy-clean stat
+          // gate must serve from cache without touching the contents.
+          const text = JSON.stringify(fixture)
+          const corrupted = text.replace(text.slice(2, 10), "!!!!!!!!")
+          yield* writeCacheText(corrupted, mtimeMs)
           const b = yield* svc.get()
           return { a, b }
         }),
       )
-      expect(first.a).toEqual(fixture)
-      expect(first.b).toEqual(fixture)
+      expect(result.a).toEqual(fixture)
+      expect(result.b).toEqual(fixture)
+    }),
+  )
+
+  it.live("a cold-start fetch populates once with no spurious refresh event", () =>
+    Effect.gen(function* () {
+      // No cache file: populate takes the network path and writes the file.
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const events = yield* EventV2.Service
+          const received: string[] = []
+          yield* events.listen((event) =>
+            Effect.sync(() => {
+              if (event.type === ModelsDev.Event.Refreshed.type) received.push(event.type)
+            }),
+          )
+          const a = yield* svc.get()
+          const b = yield* svc.get()
+          return { a, b, received }
+        }),
+      )
+      // The first get() used to see "unknown version" in the file populate had
+      // just written, invalidate, load the multi-MB catalog a second time, and
+      // publish Refreshed - a GUI-wide capability refresh on every cold start.
+      expect(result.a).toEqual(result.b)
+      expect(result.received).toEqual([])
+    }),
+  )
+
+  it.live("get() reloads identical-length cache files with a coarse mtime exactly once", () =>
+    Effect.gen(function* () {
+      const mtimeMs = Date.now() - 1000
+      const first = JSON.stringify(fixture)
+      const second = first.replace("Acme One", "Zinc One")
+      const updated = Schema.decodeUnknownSync(Schema.fromJsonString(ModelsDev.Catalog))(second)
+      expect(second.length).toBe(first.length)
+      yield* writeCacheText(first, mtimeMs)
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const events = yield* EventV2.Service
+          const received: string[] = []
+          yield* events.listen((event) =>
+            Effect.sync(() => {
+              if (event.type === ModelsDev.Event.Refreshed.type) received.push(event.type)
+            }),
+          )
+          const a = yield* svc.get()
+          yield* writeCacheText(second, mtimeMs)
+          const b = yield* svc.get()
+          const c = yield* svc.get()
+          return { a, b, c, received }
+        }),
+      )
+      expect(result.a).toEqual(fixture)
+      expect(result.b).toEqual(updated)
+      expect(result.c).toEqual(updated)
+      expect(result.received).toEqual([ModelsDev.Event.Refreshed.type])
+    }),
+  )
+
+  it.live("get() shares one reload and refresh event across concurrent callers after a catalog update", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture)
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const events = yield* EventV2.Service
+          const received: string[] = []
+          yield* events.listen((event) =>
+            Effect.sync(() => {
+              if (event.type === ModelsDev.Event.Refreshed.type) received.push(event.type)
+            }),
+          )
+          yield* svc.get()
+          yield* writeCache(fixture2)
+          const catalogs = yield* Effect.all([svc.get(), svc.get(), svc.get(), svc.get(), svc.get()], {
+            concurrency: "unbounded",
+          })
+          return { catalogs, received }
+        }),
+      )
+      for (const catalog of result.catalogs) expect(catalog).toEqual(fixture2)
+      expect(result.received).toEqual([ModelsDev.Event.Refreshed.type])
+    }),
+  )
+
+  it.live("get() retains the last complete catalog during a partial external write", () =>
+    Effect.gen(function* () {
+      yield* writeCache(fixture)
+      const state = yield* Ref.make(initialState)
+      const result = yield* provided(
+        state,
+        Effect.gen(function* () {
+          const svc = yield* ModelsDev.Service
+          const initial = yield* svc.get()
+          yield* writeCacheText('{"partial":')
+          const duringWrite = yield* svc.get()
+          yield* writeCache(fixture2)
+          const updated = yield* svc.get()
+          return { initial, duringWrite, updated }
+        }),
+      )
+      expect(result.initial).toEqual(fixture)
+      expect(result.duringWrite).toEqual(fixture)
+      expect(result.updated).toEqual(fixture2)
     }),
   )
 

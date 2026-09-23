@@ -1,10 +1,11 @@
-import { Database } from "bun:sqlite"
+import { Database, type Statement as BunStatement } from "bun:sqlite"
 import { drizzle } from "drizzle-orm/bun-sqlite"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { identity } from "effect/Function"
 import * as Layer from "effect/Layer"
+import * as Option from "effect/Option"
 import * as Scope from "effect/Scope"
 import * as Semaphore from "effect/Semaphore"
 import * as Stream from "effect/Stream"
@@ -14,8 +15,11 @@ import type { Connection } from "effect/unstable/sql/SqlConnection"
 import { classifySqliteError, SqlError } from "effect/unstable/sql/SqlError"
 import * as Statement from "effect/unstable/sql/Statement"
 import { Sqlite } from "./sqlite"
+import { type ConnectionName, executed, now, opened, queued } from "./telemetry"
 
 const ATTR_DB_SYSTEM_NAME = "db.system.name"
+// Distinct SQL texts a connection keeps prepared; drizzle emits one per code path.
+const MAX_STATEMENTS = 256
 
 const TypeId = "~@opencode-ai/core/database/SqliteBun" as const
 type TypeId = typeof TypeId
@@ -44,9 +48,33 @@ interface SqliteConnection extends Connection {
   readonly loadExtension: (path: string) => Effect.Effect<void, SqlError>
 }
 
-const make = (options: Config) =>
+const make = (options: Config, name: ConnectionName) =>
   Effect.gen(function* () {
     const native = (yield* Sqlite.Native) as Database
+
+    // bun:sqlite's own `query()` cache holds 20 statements; past that every
+    // call returns a fresh Statement nobody finalizes, and `close()` then
+    // leaves the connection (and on Windows the db/-wal/-shm files) open until
+    // GC. Own the cache instead: bounded, and finalized before the scope closes.
+    const statements = new Map<string, BunStatement>()
+    const prepare = (query: string) => {
+      const cached = statements.get(query)
+      if (cached) return cached
+      if (statements.size >= MAX_STATEMENTS) {
+        const [oldest, statement] = statements.entries().next().value!
+        statements.delete(oldest)
+        statement.finalize()
+      }
+      const statement = native.prepare(query)
+      statements.set(query, statement)
+      return statement
+    }
+    yield* Effect.addFinalizer(() =>
+      Effect.sync(() => {
+        for (const statement of statements.values()) statement.finalize()
+        statements.clear()
+      }),
+    )
 
     const compiler = Statement.makeCompilerSqlite(options.transformQueryNames)
     const transformRows = options.transformResultNames
@@ -55,11 +83,13 @@ const make = (options: Config) =>
 
     const run = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<Record<string, unknown>>, SqlError>((fiber) => {
-        const statement = native.query(query)
+        const statement = prepare(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>)
+          const started = now(fiber)
+          const rows = (statement.all(...(params as any)) ?? []) as Array<Record<string, unknown>>
+          return Effect.as(executed(name, fiber, started, query), rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -71,11 +101,13 @@ const make = (options: Config) =>
 
     const runValues = (query: string, params: ReadonlyArray<unknown> = []) =>
       Effect.withFiber<Array<unknown[]>, SqlError>((fiber) => {
-        const statement = native.query(query)
+        const statement = prepare(query)
         // @ts-ignore bun-types missing safeIntegers method, fixed in https://github.com/oven-sh/bun/pull/26627
         statement.safeIntegers(Context.get(fiber.context, Client.SafeIntegers))
         try {
-          return Effect.succeed((statement.values(...(params as any)) ?? []) as Array<unknown[]>)
+          const started = now(fiber)
+          const rows = (statement.values(...(params as any)) ?? []) as Array<unknown[]>
+          return Effect.as(executed(name, fiber, started, query), rows)
         } catch (cause) {
           return Effect.fail(
             new SqlError({
@@ -119,12 +151,28 @@ const make = (options: Config) =>
     })
 
     const semaphore = yield* Semaphore.make(1)
-    const acquirer = semaphore.withPermits(1)(Effect.succeed(connection))
+    // A single statement only passes through the permit (it runs synchronously
+    // once it has it), so what it measures is the wait behind a transaction.
+    const acquirer = Effect.withFiber<SqliteConnection>((fiber) => {
+      const requested = now(fiber)
+      return semaphore.withPermits(1)(
+        Effect.as(
+          Effect.suspend(() => queued(name, "statement", fiber, requested)),
+          connection,
+        ),
+      )
+    })
     const transactionAcquirer = Effect.uninterruptibleMask((restore) => {
       const fiber = Fiber.getCurrent()!
       const scope = Context.getUnsafe(fiber.context, Scope.Scope)
+      const requested = now(fiber)
       return Effect.as(
-        Effect.tap(restore(semaphore.take(1)), () => Scope.addFinalizer(scope, semaphore.release(1))),
+        Effect.tap(restore(semaphore.take(1)), () =>
+          Effect.andThen(
+            Scope.addFinalizer(scope, semaphore.release(1)),
+            queued(name, "transaction", fiber, requested),
+          ),
+        ),
         connection,
       )
     })
@@ -160,13 +208,41 @@ const nativeLayer = (config: Config) =>
         readwrite: config.readwrite ?? true,
         create: config.create ?? true,
       })
-      yield* Effect.addFinalizer(() => Effect.sync(() => native.close()))
+      yield* opened("writer", config.filename, () => native.close())
       if (config.disableWAL !== true) native.run("PRAGMA journal_mode = WAL;")
       return native
     }),
   )
 
-const sqliteLayer = (config: Config) => Layer.effect(Client.SqlClient, make(config))
+const sqliteLayer = (config: Config) => Layer.effect(Client.SqlClient, make(config, "db"))
+
+/**
+ * Second bun:sqlite handle on the same file, fenced with `PRAGMA query_only`
+ * rather than a readonly open: WAL readers still need a writable `-shm`, which
+ * a readonly open cannot guarantee on Windows. It never sets `journal_mode`
+ * (the writer already did) and carries its own `Semaphore(1)` through `make`,
+ * so a long select here no longer queues the writer's statements. Opened
+ * lazily by `Database.layer` after migrations; `:memory:` databases are
+ * per-connection, so they report `None` and the caller aliases the writer.
+ */
+const readLayer = (config: Config) =>
+  Layer.succeed(Sqlite.Read, {
+    open:
+      config.filename === ":memory:"
+        ? Effect.succeed(Option.none())
+        : Effect.gen(function* () {
+            const native = new Database(config.filename, { readwrite: true, create: false })
+            yield* opened("reader", config.filename, () => native.close())
+            native.run("PRAGMA query_only = ON;")
+            native.run("PRAGMA busy_timeout = 5000;")
+            native.run("PRAGMA cache_size = -16000;")
+            const client = yield* make(config, "read").pipe(
+              Effect.provideService(Sqlite.Native, native),
+              Effect.provide(Reactivity.layer),
+            )
+            return Option.some<Client.SqlClient>(client)
+          }),
+  })
 
 const drizzleLayer = Layer.effect(
   Sqlite.Drizzle,
@@ -175,8 +251,14 @@ const drizzleLayer = Layer.effect(
   }),
 )
 
-export const layer = (config: Config) =>
-  Layer.merge(
-    nativeLayer(config),
-    Layer.merge(sqliteLayer(config), drizzleLayer).pipe(Layer.provide(nativeLayer(config))),
+// One `nativeLayer` identity: the memo map dedupes a layer by reference, so a
+// second `nativeLayer(config)` here would open a third, write-capable handle
+// (OpencodeX-fs2.5). One `Database` layer is one writer plus one reader.
+export const layer = (config: Config) => {
+  const native = nativeLayer(config)
+  return Layer.mergeAll(
+    native,
+    Layer.merge(sqliteLayer(config), drizzleLayer).pipe(Layer.provide(native)),
+    readLayer(config),
   ).pipe(Layer.provide(Reactivity.layer))
+}

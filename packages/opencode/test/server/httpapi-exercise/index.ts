@@ -59,6 +59,71 @@ const scenarios: Scenario[] = [
       check(body.healthy === true, "server should report healthy")
     }),
   http.protected
+    .get("/global/restart-readiness", "global.restartReadiness")
+    .global()
+    .at(() => ({ path: "/global/restart-readiness?excludeSessionID=ses_httpapi_self" }))
+    .json(200, (body) => {
+      object(body)
+      check(typeof body.ready === "boolean", "restart readiness should report a boolean ready flag")
+      object(body.blockers)
+      check(body.ready === true, "an idle exerciser instance should be ready to restart")
+    }),
+  http.protected
+    .post("/session/{sessionID}/child/{childSessionID}/retry", "session.child.retry")
+    .authParity()
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const parent = yield* ctx.session({ title: "retry parent" })
+        const otherParent = yield* ctx.session({ title: "other retry parent" })
+        const child = yield* ctx.session({ title: "retry child", parentID: otherParent.id })
+        return { parent, child }
+      }),
+    )
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/child/{childSessionID}/retry", {
+        sessionID: ctx.state.parent.id,
+        childSessionID: ctx.state.child.id,
+      }),
+      headers: ctx.headers(),
+    }))
+    .json(400),
+  http.protected
+    .post("/session/{sessionID}/child/{childSessionID}/retry", "session.child.retry.nonblocked")
+    .authParity()
+    .seeded((ctx) => ctx.retryChild())
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/child/{childSessionID}/retry", {
+        sessionID: ctx.state.parent.id,
+        childSessionID: ctx.state.child.id,
+      }),
+      headers: ctx.headers(),
+    }))
+    .json(400),
+  http.protected
+    .post("/session/{sessionID}/child/{childSessionID}/retry", "session.child.retry.no_route")
+    .authParity()
+    .seeded((ctx) => ctx.retryChild({ blocked: true }))
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/child/{childSessionID}/retry", {
+        sessionID: ctx.state.parent.id,
+        childSessionID: ctx.state.child.id,
+      }),
+      headers: ctx.headers(),
+    }))
+    .json(400),
+  http.protected
+    .post("/session/{sessionID}/child/{childSessionID}/retry", "session.child.retry.partial_output")
+    .authParity()
+    .seeded((ctx) => ctx.retryChild({ blocked: true, partialOutput: true }))
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/child/{childSessionID}/retry", {
+        sessionID: ctx.state.parent.id,
+        childSessionID: ctx.state.child.id,
+      }),
+      headers: ctx.headers(),
+    }))
+    .json(400),
+  http.protected
     .get("/global/event", "global.event")
     .global()
     .stream()
@@ -463,6 +528,14 @@ const scenarios: Scenario[] = [
     .at((ctx) => ({ path: "/sync/history", headers: ctx.headers(), body: {} }))
     .json(200, array),
   http.protected
+    .post("/sync/history/page", "sync.history.page")
+    .at((ctx) => ({ path: "/sync/history/page", headers: ctx.headers(), body: { state: {} } }))
+    .json(200, (body) => {
+      object(body)
+      check(Array.isArray(body.events), "history page should return an events array")
+      check(body.next === null || typeof body.next === "string", "history page cursor should be null or a string")
+    }),
+  http.protected
     .post("/sync/replay", "sync.replay")
     .at((ctx) => ({ path: "/sync/replay", headers: ctx.headers(), body: { directory: ctx.directory, events: [] } }))
     .status(400),
@@ -535,8 +608,50 @@ const scenarios: Scenario[] = [
     }),
   http.protected
     .get("/session/status", "session.status")
-    .seeded((ctx) => ctx.session({ title: "Status session" }))
-    .json(200, object),
+    .seeded((ctx) => ctx.retryChild({ background: true }))
+    .json(200, (body, ctx) => {
+      object(body)
+      const status = body[ctx.state.parent.id]
+      check(isRecord(status) && isRecord(status.background), "parent status should include background work")
+      const jobs = status.background.jobs
+      array(jobs)
+      const job = jobs[0]
+      check(isRecord(job), "background status should include a job")
+      check(job.id === ctx.state.child.id, "background job should expose a stable child key")
+      check(job.sessionID === ctx.state.child.id, "background job should expose its child session")
+      check(job.status === "running", "live background job should report running status")
+      check(status.background.running === true, "a working child should read as running work")
+    }),
+  http.protected
+    .get("/session/status", "session.status.settled")
+    .seeded((ctx) => ctx.retryChild({ background: true, settled: "pending" }))
+    .json(200, (body, ctx) => {
+      object(body)
+      const status = body[ctx.state.parent.id]
+      check(isRecord(status) && isRecord(status.background), "an undelivered report should still be reported")
+      const jobs = status.background.jobs
+      array(jobs)
+      const job = jobs[0]
+      check(isRecord(job), "background status should include a job")
+      check(job.sessionID === ctx.state.child.id, "background status should include the child")
+      check(job.status === "completed", "a settled child must not be advertised as running")
+      check(job.delivery === "pending", "the status contract should expose the durable delivery outcome")
+      check(typeof job.completedAt === "number", "the status contract should expose the completion time")
+      check(status.background.running === false, "a settled child is outstanding work, not running work")
+    }),
+  http.protected
+    .get("/session/status", "session.status.delivered")
+    .seeded((ctx) => ctx.retryChild({ background: true, settled: "delivered" }))
+    .json(200, (body, ctx) => {
+      object(body)
+      const status = body[ctx.state.parent.id]
+      // The phantom worker: a live owner and a finished child. Nothing is
+      // owed to the parent anymore, so the job is retired outright.
+      check(
+        status === undefined || (isRecord(status) && status.background === undefined),
+        "a delivered background child should leave no background work behind",
+      )
+    }),
   http.protected
     .post("/session", "session.create")
     .mutating()
@@ -621,6 +736,66 @@ const scenarios: Scenario[] = [
       check(
         body.some((item) => isRecord(item) && item.id === ctx.state.child.id && item.parentID === ctx.state.parent.id),
         "children should include seeded child",
+      )
+    }),
+  http.protected
+    .get("/session/{sessionID}/children", "session.children.live")
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const parent = yield* ctx.session({ title: "Live parent" })
+        const settled = yield* ctx.session({ title: "Settled child", parentID: parent.id })
+        return { parent, settled }
+      }),
+    )
+    .at((ctx) => ({
+      path: `${route("/session/{sessionID}/children", { sessionID: ctx.state.parent.id })}?state=live`,
+      headers: ctx.headers(),
+    }))
+    .json(200, (body, ctx) => {
+      array(body)
+      check(
+        !body.some((item) => isRecord(item) && item.id === ctx.state.settled.id),
+        "live children should exclude settled children",
+      )
+    }),
+  http.protected
+    .get("/session/tree", "session.tree")
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const root = yield* ctx.session({ title: "Tree root" })
+        const child = yield* ctx.session({ title: "Tree child", parentID: root.id })
+        return { root, child }
+      }),
+    )
+    .at((ctx) => ({ path: "/session/tree?live=false", headers: ctx.headers() }))
+    .json(200, (body, ctx) => {
+      array(body)
+      const root = body.find((item) => isRecord(item) && item.id === ctx.state.root.id)
+      if (!isRecord(root)) return check(false, "tree should include its root regardless of liveness")
+      array(root.children)
+      check(
+        root.children.some((item) => isRecord(item) && item.id === ctx.state.child.id),
+        "live=false should include settled direct children",
+      )
+    }),
+  http.protected
+    .get("/session/tree", "session.tree.live")
+    .seeded((ctx) =>
+      Effect.gen(function* () {
+        const root = yield* ctx.session({ title: "Live tree root" })
+        const settled = yield* ctx.session({ title: "Settled tree child", parentID: root.id })
+        return { root, settled }
+      }),
+    )
+    .at((ctx) => ({ path: "/session/tree?live=true", headers: ctx.headers() }))
+    .json(200, (body, ctx) => {
+      array(body)
+      const root = body.find((item) => isRecord(item) && item.id === ctx.state.root.id)
+      if (!isRecord(root)) return check(false, "tree should retain settled roots when live=true")
+      array(root.children)
+      check(
+        !root.children.some((item) => isRecord(item) && item.id === ctx.state.settled.id),
+        "live=true should exclude settled direct children",
       )
     }),
   http.protected
@@ -776,6 +951,20 @@ const scenarios: Scenario[] = [
     .at((ctx) => ({ path: route("/session/{sessionID}/abort", { sessionID: ctx.state.id }), headers: ctx.headers() }))
     .json(200, (body) => {
       check(body === true, "abort should return true")
+    }),
+  http.protected
+    .post("/session/{sessionID}/message/{messageID}/cancel", "session.cancelQueued.missing")
+    .seeded((ctx) => ctx.session({ title: "Cancel queued" }))
+    .at((ctx) => ({
+      path: route("/session/{sessionID}/message/{messageID}/cancel", {
+        sessionID: ctx.state.id,
+        messageID: "msg_httpapi_missing",
+      }),
+      headers: ctx.headers(),
+    }))
+    .json(200, (body) => {
+      object(body)
+      check(body.outcome === "missing", "cancelling a message nobody queued should report missing")
     }),
   http.protected
     .post("/session/{sessionID}/abort", "session.abort.missing")

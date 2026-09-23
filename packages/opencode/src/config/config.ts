@@ -292,6 +292,22 @@ export const Info = Schema.Struct({
       mcp_timeout: Schema.optional(PositiveInt).annotate({
         description: "Timeout in milliseconds for model context protocol (MCP) requests",
       }),
+      search_timeout: Schema.optional(PositiveInt).annotate({
+        description:
+          "Timeout in milliseconds for the glob and grep tools. On expiry the search stops and returns the partial results gathered so far. Defaults to 60000.",
+      }),
+      stream_idle_timeout: Schema.optional(PositiveInt).annotate({
+        description:
+          "Timeout in milliseconds between events on an LLM stream before the turn fails as retryable. Defaults to 300000.",
+      }),
+      tool_inflight_timeout: Schema.optional(PositiveInt).annotate({
+        description:
+          "Ceiling in milliseconds a locally executed tool may hold the stream idle watchdog paused, measured wall-clock from its tool-call to its tool-result. On expiry the turn fails naming the tool. Defaults to 6x stream_idle_timeout (1800000).",
+      }),
+      stale_execution_timeout: Schema.optional(PositiveInt).annotate({
+        description:
+          "Timeout in milliseconds a finished-but-unsettled session execution may keep renewing its lease before the recovery sweep force-settles it. Defaults to 600000.",
+      }),
       policies: Schema.optional(Schema.mutable(Schema.Array(ConfigExperimental.Policy))).annotate({
         description: "Policy statements applied to supported resources, such as provider access",
       }),

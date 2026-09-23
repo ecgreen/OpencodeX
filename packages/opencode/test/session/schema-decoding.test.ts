@@ -228,6 +228,24 @@ describe("SessionStatus.Info", () => {
     expect(decode({ type: "busy" })).toEqual({ type: "busy" })
   })
 
+  test("accepts additive background projection on every base variant", () => {
+    const background = {
+      running: true,
+      jobs: [
+        {
+          id: sessionID,
+          sessionID,
+          status: "running" as const,
+          role: "Researcher",
+          title: "Inspect status",
+          owner: "local:1:run:1",
+        },
+      ],
+    }
+    expect(decode({ type: "idle", background })).toEqual({ type: "idle", background })
+    expect(decode({ type: "busy", background })).toEqual({ type: "busy", background })
+  })
+
   test("retry carries attempt/message/next", () => {
     const input = {
       type: "retry" as const,
@@ -236,6 +254,21 @@ describe("SessionStatus.Info", () => {
       next: 500,
     }
     expect(decode(input)).toEqual(input)
+  })
+
+  test("blocked and monitoring are additive states", () => {
+    const blocked = {
+      type: "blocked" as const,
+      childSessionID: sessionID,
+      attemptedModels: ["provider/model"],
+      error: "Provider provider/model: quota exceeded",
+      retryAt: 500,
+    }
+    expect(decode(blocked)).toEqual(blocked)
+    expect(decode({ type: "monitoring", childSessionID: sessionID })).toEqual({
+      type: "monitoring",
+      childSessionID: sessionID,
+    })
   })
 
   test("rejects unknown type", () => {

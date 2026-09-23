@@ -3,14 +3,16 @@ import { randomBytes } from "node:crypto"
 import { rememberBackendAuthority } from "./backend-authority.js"
 import fs from "node:fs"
 import {
-  checkCoordinatorCompatibility,
-  fetchCoordinatorHealth,
-  isCoordinatorProcessAlive,
+  CoordinatorUnreachableError,
+  createCoordinatorProber,
   isMissingCoordinatorFile,
   readCoordinatorManifestFile,
   readCoordinatorManifestToken,
   removeCoordinatorManifest as removeCoordinatorManifestIn,
+  resolveCoordinatorAttachment,
   startCoordinatorClientLease as startCoordinatorClientLeaseIn,
+  type CoordinatorProbeMode,
+  type CoordinatorProber,
 } from "@opencode-ai/sdk/coordinator"
 import {
   COORDINATOR_STATE_ROOT,
@@ -31,6 +33,11 @@ import {
   type SidecarLaunch,
 } from "./sidecar-launch.js"
 import { stopDetachedChild } from "./sidecar-lifecycle.js"
+import {
+  CoordinatorVersionMismatchError,
+  createCoordinatorMismatchApproval,
+  type CoordinatorIdentity,
+} from "./sidecar-state.js"
 import { coordinatorEnvironment } from "./process-environment.js"
 
 export type SidecarConnection = {
@@ -49,19 +56,22 @@ type SidecarState = {
   generation: number
 }
 
+const coordinatorMismatchApproval = createCoordinatorMismatchApproval()
+
+export function pendingCoordinatorVersionMismatch() {
+  return coordinatorMismatchApproval.pending()
+}
+
+export function allowCoordinatorVersionMismatch(identity: CoordinatorIdentity) {
+  coordinatorMismatchApproval.approve(identity)
+}
+
 /**
  * A coordinator whose server version this GUI cannot verify is refused, never
  * replaced: the manifest stays, the process keeps running, and any client that
  * does match it stays attached. Killing it would put a second writer on the
  * same database, which is the failure the whole attach protocol prevents.
  */
-class CoordinatorVersionMismatchError extends Error {
-  constructor(message: string) {
-    super(message)
-    this.name = "CoordinatorVersionMismatchError"
-  }
-}
-
 /* Generous on purpose: the coordinator is `bun run` over the full opencode
    source graph, and a dev machine under load (builds, test suites) can push a
    cold start well past 15s. The wait loop still returns the moment the
@@ -104,7 +114,12 @@ export function startSidecar(signal?: AbortSignal) {
         state.child = undefined
       const connection = connectionFromManifest(manifest, directory)
       state.connection = connection
+      coordinatorMismatchApproval.clear()
       return connection
+    })
+    .catch((error) => {
+      if (!(error instanceof CoordinatorVersionMismatchError)) coordinatorMismatchApproval.clear()
+      throw error
     })
     .finally(() => {
       signal?.removeEventListener("abort", abort)
@@ -119,6 +134,7 @@ export function startSidecar(signal?: AbortSignal) {
 }
 
 export async function stopSidecar() {
+  coordinatorMismatchApproval.clear()
   state.generation += 1
   const startup = state.startup
   const lease = state.lease
@@ -157,34 +173,58 @@ function connectionFromManifest(manifest: CoordinatorManifest, directory: string
   }
 }
 
-async function activeCoordinator(key: string, database: string) {
+export type CoordinatorAttachOptions = {
+  mode?: CoordinatorProbeMode
+  fetch?: typeof globalThis.fetch
+  probe?: CoordinatorProber
+}
+
+/**
+ * The GUI's half of the attach decision. It used to be a near-verbatim copy of
+ * the TUI's, and carried the identical single-probe bug; both now apply the
+ * side effects of one shared `resolveCoordinatorAttachment` so they cannot
+ * diverge again.
+ */
+async function activeCoordinator(key: string, database: string, options?: CoordinatorAttachOptions) {
   const manifest = await readActiveManifest(key)
-  if (!manifest) return undefined
-  if (
-    manifest.key !== key ||
-    coordinatorDatabaseIdentity(manifest.database) !== coordinatorDatabaseIdentity(database)
-  ) {
-    await removeCoordinatorManifest(key, manifest.token)
+  if (!manifest) {
+    coordinatorMismatchApproval.clear()
     return undefined
   }
-  const health = await fetchCoordinatorHealth(manifest)
-  if (health?.healthy === true) {
-    const compatibility = checkCoordinatorCompatibility({
-      manifest,
-      clientVersion: sidecarVersion(),
-      healthVersion: health.version,
-    })
-    if (!compatibility.compatible) {
-      throw new CoordinatorVersionMismatchError(compatibility.message ?? "Coordinator version mismatch")
-    }
-    if (compatibility.reason === "local" && compatibility.message) console.warn(compatibility.message)
-    return manifest
+  const resolution = await resolveCoordinatorAttachment({
+    manifest,
+    key,
+    database,
+    clientVersion: sidecarVersion(),
+    mode: options?.mode ?? "decide",
+    probe: options?.probe ?? createCoordinatorProber({ fetch: options?.fetch }),
+    identity: coordinatorDatabaseIdentity,
+  })
+  if (resolution.action === "attach") {
+    coordinatorMismatchApproval.clear()
+    if (resolution.warning) console.warn(resolution.warning)
+    return resolution.manifest
   }
-  if (isCoordinatorProcessAlive(manifest.pid)) {
-    throw new Error(`OpencodeX coordinator process ${manifest.pid} is alive but unhealthy; refusing to replace it`)
+  if (resolution.action === "reclaim") {
+    coordinatorMismatchApproval.clear()
+    await removeCoordinatorManifest(key, resolution.manifest.token)
+    return undefined
   }
-  await removeCoordinatorManifest(key, manifest.token)
-  return undefined
+  /* Only a plain version mismatch is a question for the human; every other
+     refusal invalidates whatever they last approved, so the approval is
+     dropped before the throw. */
+  if (resolution.code === "version" && resolution.reason === "mismatch") {
+    const identity = { key: resolution.manifest.key, token: resolution.manifest.token }
+    if (coordinatorMismatchApproval.consume(identity)) return resolution.manifest
+    coordinatorMismatchApproval.observe(identity)
+    throw new CoordinatorVersionMismatchError(resolution.message)
+  }
+  coordinatorMismatchApproval.clear()
+  /* `identity` and the non-mismatch compatibility refusals are facts about the
+     process that answered, not about how long it took; only the unreachable
+     ones carry the probe transcript worth reporting. */
+  if (resolution.code === "version" || resolution.code === "identity") throw new Error(resolution.message)
+  throw new CoordinatorUnreachableError(resolution.manifest, resolution.probe, resolution.message)
 }
 
 async function readActiveManifest(key: string) {
@@ -219,6 +259,7 @@ function startCoordinatorClientLease(key: string) {
 }
 
 async function spawnCoordinator(directory: string, key: string, database: string, signal: AbortSignal) {
+  coordinatorMismatchApproval.clear()
   throwIfStartupStopped(signal)
   const password = randomBytes(32).toString("base64url")
   const token = randomBytes(32).toString("base64url")

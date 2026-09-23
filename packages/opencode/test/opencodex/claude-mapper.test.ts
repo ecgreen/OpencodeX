@@ -1,14 +1,17 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, spyOn, test } from "bun:test"
+import { create } from "@opencode-ai/core/util/log"
 import { nextClaudeEvent } from "../../src/opencodex/claude-driver"
 import {
   finalizeAbandonedTurn,
   initialState,
   mapEvent,
   normalizeToolName,
+  countRewakeableTasks,
   type ClaudeEvent,
   type MapperContext,
   type MapperState,
   type SessionWrite,
+  delegationTitle,
 } from "../../src/opencodex/claude-mapper"
 
 function context(): MapperContext {
@@ -113,6 +116,24 @@ describe("claude stream-json mapper", () => {
       tool: "read",
       state: { status: "completed", output: "line one", input: { file_path: "a.ts" } },
     })
+  })
+
+  test("warns safely when a tool result has no pending call", () => {
+    const warning = spyOn(create({ service: "claude-mapper" }), "warn")
+    run([
+      {
+        type: "user",
+        message: { content: [{ type: "tool_result", tool_use_id: "call_missing", content: "secret output" }] },
+      },
+    ])
+
+    expect(warning).toHaveBeenCalledWith("dropped tool_result with no pending part", {
+      sessionID: "ses_1",
+      callID: "call_missing",
+      hadMessage: false,
+    })
+    expect(JSON.stringify(warning.mock.calls)).not.toContain("secret output")
+    warning.mockRestore()
   })
 
   test("normalizes file tool inputs to native keys so transcript titles resolve", () => {
@@ -536,6 +557,35 @@ describe("background subagents keep the turn open", () => {
   // when they report back. Finishing on that first result is what flipped
   // sessions to idle mid-delegation and orphaned the continuation.
   const agentTask = { task_id: "a1", task_type: "local_agent", description: "probe agent" }
+  // #38 Task 19. A persistent `Monitor` is a `local_bash` task that runs until
+  // TaskStop or session end; nothing ever re-wakes the model for it, so
+  // counting it parked the turn - and the session's execution row - forever.
+  const shellTask = { task_id: "blbm0vycm", task_type: "local_bash", description: "PR checks settling" }
+
+  test("only re-wakeable tasks count as live background work", () => {
+    expect(countRewakeableTasks([shellTask])).toBe(0)
+    expect(countRewakeableTasks([{ task_id: "m1", task_type: "monitor_mcp" }])).toBe(0)
+    expect(countRewakeableTasks([{ task_id: "m2", task_type: "monitor_ws" }])).toBe(0)
+    expect(countRewakeableTasks([shellTask, agentTask])).toBe(1)
+    expect(countRewakeableTasks([{ task_id: "w1", task_type: "local_workflow" }])).toBe(1)
+    // Conservative on anything it cannot positively classify: an unrecognised
+    // or absent type keeps today's pause rather than dropping a real delegate.
+    expect(countRewakeableTasks([{ task_id: "x1", task_type: "future_agent" }])).toBe(1)
+    expect(countRewakeableTasks([{ task_id: "x2" }])).toBe(1)
+    expect(countRewakeableTasks(undefined)).toBe(0)
+  })
+
+  test("a result finishes the turn when only a shell monitor is live", () => {
+    const { writes, state } = run([
+      { type: "system", subtype: "init", session_id: "cc-1" },
+      { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "737 verdict: report and stop." }] } },
+      { type: "system", subtype: "background_tasks_changed", tasks: [shellTask] } as ClaudeEvent,
+      { type: "result", subtype: "success", total_cost_usd: 0.02, usage: { input_tokens: 10, output_tokens: 5 } },
+    ])
+
+    expect(state.finished).toBe(true)
+    expect(messages(writes).at(-1)?.time.completed).toBeGreaterThan(0)
+  })
 
   test("a result while background tasks are live does not finish the turn", () => {
     const { writes, state } = run([
@@ -580,12 +630,86 @@ describe("background subagents keep the turn open", () => {
     expect(completed?.cost).toBeCloseTo(0.05, 10)
   })
 
+  test("a failed result ignores live background tasks and finishes promptly", () => {
+    const { writes, state } = run([
+      { type: "system", subtype: "background_tasks_changed", tasks: [agentTask] } as ClaudeEvent,
+      { type: "result", subtype: "error_during_execution", is_error: true },
+    ])
+
+    expect(state.finished).toBe(true)
+    expect(messages(writes).at(-1)?.time.completed).toBeGreaterThan(0)
+  })
+
+  test("an abort ignores live background tasks and finishes promptly", () => {
+    const paused = run([
+      { type: "assistant", message: { id: "m1", content: [{ type: "text", text: "Waiting" }] } },
+      { type: "system", subtype: "background_tasks_changed", tasks: [agentTask] } as ClaudeEvent,
+    ])
+    const closing = finalizeAbandonedTurn(paused.state, context(), { reason: "abort" })
+
+    expect(closing.state.finished).toBe(true)
+    expect(messages(closing.writes).at(-1)?.time.completed).toBeGreaterThan(0)
+  })
+
   test("a malformed background_tasks_changed payload counts as no live tasks", () => {
     const { state } = run([
       { type: "system", subtype: "background_tasks_changed" } as ClaudeEvent,
       { type: "result", subtype: "success", total_cost_usd: 0.01 },
     ])
     expect(state.finished).toBe(true)
+  })
+})
+
+describe("swarm delegation titles", () => {
+  // Every delegation prompt opens with the role's instruction boilerplate, so
+  // clients that title by first line showed "HIGHEST-PRIORITY HARD RULE: ..."
+  // on every row (mobile screenshot 2026-08-28). The server stamps the title.
+  const prompt = [
+    "HIGHEST-PRIORITY HARD RULE: Be as concise as possible at all times.",
+    "You are the QA engineer for this swarm.",
+    "Validate the coordinator health probe against a stalled backend and report failures first.",
+    "Details follow.",
+  ].join("\n")
+
+  test("stamps Task <role>: <first non-boilerplate line> on running and completed parts", () => {
+    const { writes } = run([
+      {
+        type: "assistant",
+        message: {
+          id: "m1",
+          content: [
+            {
+              type: "tool_use",
+              id: "call_d1",
+              name: "mcp__opencodex_swarm__delegate",
+              input: { role: "Goomba - QA (Validation)", prompt },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        message: {
+          content: [{ type: "tool_result", tool_use_id: "call_d1", content: [{ type: "text", text: "ok" }] }],
+        },
+      },
+    ])
+    const tools = parts(writes).flatMap((part) => (part.type === "tool" ? [part] : []))
+    expect(tools).toHaveLength(2)
+    const expected = "Task Goomba - QA (Validation): Validate the coordinator health probe against a stalled bac…"
+    expect(tools[0]?.state).toMatchObject({ status: "running", title: expected })
+    expect(tools[1]?.state).toMatchObject({ status: "completed", title: expected })
+  })
+
+  test("falls back to 'delegation' when the prompt is all boilerplate", () => {
+    expect(delegationTitle("task", { role: "Coder", prompt: "HIGHEST-PRIORITY HARD RULE: be concise." })).toBe(
+      "Task Coder: delegation",
+    )
+  })
+
+  test("leaves native task calls and other tools alone", () => {
+    expect(delegationTitle("task", { subagent_type: "general", description: "Do it" })).toBeUndefined()
+    expect(delegationTitle("bash", { role: "Coder", prompt: "x" })).toBeUndefined()
   })
 })
 

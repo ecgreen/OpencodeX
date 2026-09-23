@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { deriveUiState } from "../../src/opencodex/session-state"
+import { SessionID } from "../../src/session/schema"
 
 function session(overrides: Partial<{ id: string; parentID: string; updated: number }> = {}) {
   return {
@@ -44,5 +45,60 @@ describe("deriveUiState", () => {
       questions: [],
     })
     expect(state.displayStatus).toBe("input_needed")
+  })
+
+  test("blocked is actionable while monitoring remains active", () => {
+    expect(
+      deriveUiState({
+        session: session({ id: "ses_child", parentID: "ses_root" }),
+        status: {
+          type: "blocked",
+          childSessionID: "ses_child",
+          attemptedModels: ["provider/model"],
+          error: "Provider provider/model: quota exceeded",
+        } as never,
+        permissions: [],
+        questions: [],
+      }).displayStatus,
+    ).toBe("input_needed")
+    expect(
+      deriveUiState({
+        session: session({ id: "ses_child", parentID: "ses_root" }),
+        status: { type: "monitoring", childSessionID: "ses_child" } as never,
+        permissions: [],
+        questions: [],
+      }).displayStatus,
+    ).toBe("in_progress")
+  })
+})
+
+describe("deriveUiState mark-unread", () => {
+  test("an explicit mark keeps a fully-seen session unread", () => {
+    const state = deriveUiState({
+      session: session({ updated: 100 }),
+      permissions: [],
+      questions: [],
+      state: {
+        sessionID: SessionID.make("ses_root"),
+        seenAt: 200,
+        markedUnreadAt: 300,
+        reviewedFiles: [],
+        timeUpdated: 300,
+      },
+    })
+    expect(state.markedUnreadAt).toBe(300)
+    expect(state.updated).toBe(true)
+  })
+
+  test("a seen session with no mark reads as read, and carries the revision clients echo back", () => {
+    const state = deriveUiState({
+      session: session({ updated: 100 }),
+      permissions: [],
+      questions: [],
+      state: { sessionID: SessionID.make("ses_root"), seenAt: 200, reviewedFiles: [], timeUpdated: 250 },
+    })
+    expect(state.markedUnreadAt).toBeUndefined()
+    expect(state.updated).toBe(false)
+    expect(state.revision).toBe(250)
   })
 })

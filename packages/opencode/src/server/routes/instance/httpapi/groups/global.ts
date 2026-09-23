@@ -7,11 +7,33 @@ import { Schema } from "effect"
 import { HttpApi, HttpApiEndpoint, HttpApiError, HttpApiGroup, HttpApiSchema, OpenApi } from "effect/unstable/httpapi"
 import { described } from "./metadata"
 import { ConflictError, ForbiddenError, InvalidRequestError } from "../errors"
+import { SessionID } from "@/session/schema"
 
 const GlobalHealth = Schema.Struct({
   healthy: Schema.Literal(true),
   version: Schema.String,
   active: Schema.Boolean,
+  processRole: Schema.String,
+  runID: Schema.String,
+  databaseID: Schema.String,
+  coordinatorKey: Schema.String,
+  eventBusID: Schema.String,
+})
+
+const GlobalRestartReadiness = Schema.Struct({
+  ready: Schema.Boolean,
+  checkedAt: Schema.Number,
+  blockers: Schema.Struct({
+    sessionExecutions: Schema.Boolean,
+    sessionCommands: Schema.Boolean,
+    sessionInteractions: Schema.Boolean,
+    jobs: Schema.Boolean,
+    swarms: Schema.Boolean,
+  }),
+})
+
+export const GlobalRestartReadinessQuery = Schema.Struct({
+  excludeSessionID: Schema.optional(SessionID),
 })
 
 const SyncEventSchemas = EventV2.registry
@@ -64,6 +86,7 @@ const GlobalUpgradeResult = Schema.Union([
 
 export const GlobalPaths = {
   health: "/global/health",
+  restartReadiness: "/global/restart-readiness",
   event: "/global/event",
   config: "/global/config",
   dispose: "/global/dispose",
@@ -83,6 +106,16 @@ export const GlobalApi = HttpApi.make("global").add(
           identifier: "global.health",
           summary: "Get health",
           description: "Get health information about the OpenCode server.",
+        }),
+      ),
+      HttpApiEndpoint.get("restartReadiness", GlobalPaths.restartReadiness, {
+        query: GlobalRestartReadinessQuery,
+        success: described(GlobalRestartReadiness, "Restart readiness information"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "global.restartReadiness",
+          summary: "Check restart readiness",
+          description: "Check whether authoritative session and automation work is idle before restarting the server.",
         }),
       ),
       HttpApiEndpoint.get("event", GlobalPaths.event, {

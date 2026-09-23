@@ -42,6 +42,11 @@ describe("session.retry.delay", () => {
     expect(SessionRetry.delay(4, error)).toBe(1500)
   })
 
+  test("clamps negative retry hints to zero", () => {
+    expect(SessionRetry.delay(1, apiError({ "retry-after-ms": "-1" }))).toBe(0)
+    expect(SessionRetry.delay(1, apiError({ "retry-after": "-1" }))).toBe(0)
+  })
+
   test("uses retry-after seconds when reasonable", () => {
     const error = apiError({ "retry-after": "30" })
     expect(SessionRetry.delay(3, error)).toBe(30000)
@@ -112,6 +117,27 @@ describe("session.retry.delay", () => {
       })
     }),
   )
+
+  test("policy does not schedule a retry when visible output makes replay unsafe", async () => {
+    const error = apiError({ "retry-after-ms": "0" })
+    const updates: number[] = []
+    const step = await Effect.runPromise(
+      Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          parse: Schema.decodeUnknownSync(SessionLegacy.APIError.Schema),
+          canRetry: () => false,
+          set: (info) => Effect.sync(() => updates.push(info.attempt)),
+        }),
+      ),
+    )
+
+    await expect(Promise.resolve().then(() => Effect.runPromise(step(error)))).rejects.toMatchObject({
+      _tag: "Done",
+      value: 1,
+    })
+    expect(updates).toEqual([])
+  })
+
 })
 
 describe("session.retry.retryable", () => {
@@ -237,6 +263,23 @@ describe("session.retry.retryable", () => {
     expect(SessionRetry.retryable(error)).toBeUndefined()
   })
 
+  test("fails quota and authentication errors fast even when marked retryable", () => {
+    const quota = Schema.decodeUnknownSync(SessionLegacy.APIError.Schema)(
+      new SessionLegacy.APIError({
+        message: "quota exhausted",
+        isRetryable: true,
+        statusCode: 429,
+        metadata: { code: "insufficient_quota" },
+      }).toObject(),
+    )
+    const auth = Schema.decodeUnknownSync(SessionLegacy.APIError.Schema)(
+      new SessionLegacy.APIError({ message: "unauthorized", isRetryable: true, statusCode: 401 }).toObject(),
+    )
+    expect(SessionRetry.retryable(quota)).toBeUndefined()
+    expect(SessionRetry.retryable(auth)).toBeUndefined()
+    expect(SessionRetry.retryable({ name: "ProviderAuthError", data: { message: "expired" } })).toBeUndefined()
+  })
+
   test("retries ZlibError decompression failures", () => {
     const error = Schema.decodeUnknownSync(SessionLegacy.APIError.Schema)(
       new SessionLegacy.APIError({
@@ -305,7 +348,7 @@ describe("session.message-v2.fromError", () => {
     expect(retryable).toEqual({ message: "Connection reset by server" })
   })
 
-  test("marks OpenAI 404 status codes as retryable", () => {
+  test("does not retry stream-wrapped 404 API errors and preserves their body", async () => {
     const error = new APICallError({
       message: "boom",
       url: "https://api.openai.com/v1/chat/completions",
@@ -315,9 +358,84 @@ describe("session.message-v2.fromError", () => {
       responseBody: '{"error":"boom"}',
       isRetryable: false,
     })
-    const result = MessageV2.fromError(error, { providerID: ProviderV2.ID.make("openai") })
+    const result = MessageV2.fromError(new ProviderError.ResponseStreamError("stream failed", { cause: error }), {
+      providerID: ProviderV2.ID.make("openai"),
+    })
     if (!SessionLegacy.APIError.isInstance(result)) throw new Error("expected APIError")
-    expect(result.data.isRetryable).toBe(true)
+    expect(result.data.isRetryable).toBe(false)
+    expect(result.data.responseBody).toBe('{"error":"boom"}')
+    expect(SessionRetry.retryable(result)).toBeUndefined()
+    const step = await Effect.runPromise(
+      Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          parse: Schema.decodeUnknownSync(SessionLegacy.APIError.Schema),
+          set: () => Effect.void,
+        }),
+      ),
+    )
+    await expect(Promise.resolve().then(() => Effect.runPromise(step(result)))).rejects.toMatchObject({
+      _tag: "Done",
+      value: 1,
+    })
+  })
+
+  test("classifies direct and stream 4xx status exceptions independently of SDK retryability", () => {
+    const cases = [
+      [400, false],
+      [404, false],
+      [408, true],
+      [409, true],
+      [429, true],
+    ] as const
+    cases.forEach(([statusCode, isRetryable]) => {
+      const error = new APICallError({
+        message: "failed",
+        url: "https://example.com",
+        requestBodyValues: {},
+        statusCode,
+        responseHeaders: {},
+        isRetryable: false,
+      })
+      const direct = MessageV2.fromError(error, { providerID })
+      const stream = MessageV2.fromError(new ProviderError.ResponseStreamError("failed", { statusCode }), { providerID })
+      if (!SessionLegacy.APIError.isInstance(direct) || !SessionLegacy.APIError.isInstance(stream)) {
+        throw new Error("expected APIError")
+      }
+      expect(direct.data.isRetryable).toBe(isRetryable)
+      expect(stream.data.isRetryable).toBe(isRetryable)
+    })
+  })
+
+  test("retries stream-wrapped 503 API errors only to the attempt cap", async () => {
+    const result = MessageV2.fromError(
+      new ProviderError.ResponseStreamError("stream failed", {
+        statusCode: 503,
+        // Zero backoff: the policy's real delays (2s, 4s) are what this test
+        // was timing out on; the attempt cap is what it asserts.
+        responseHeaders: { "retry-after-ms": "0" },
+        responseBody: '{"error":"unavailable"}',
+      }),
+      { providerID },
+    )
+    if (!SessionLegacy.APIError.isInstance(result)) throw new Error("expected APIError")
+    expect(result.data.responseBody).toBe('{"error":"unavailable"}')
+    expect(SessionRetry.retryable(result)).toEqual({ message: "stream failed" })
+    const attempts: number[] = []
+    const step = await Effect.runPromise(
+      Schedule.toStepWithMetadata(
+        SessionRetry.policy({
+          parse: Schema.decodeUnknownSync(SessionLegacy.APIError.Schema),
+          set: (info) => Effect.sync(() => attempts.push(info.attempt)),
+        }),
+      ),
+    )
+    await Effect.runPromise(step(result))
+    await Effect.runPromise(step(result))
+    await expect(Promise.resolve().then(() => Effect.runPromise(step(result)))).rejects.toMatchObject({
+      _tag: "Done",
+      value: 3,
+    })
+    expect(attempts).toEqual([1, 2])
   })
 
   test("converts OpenAI server_error stream chunks to retryable APIError", () => {

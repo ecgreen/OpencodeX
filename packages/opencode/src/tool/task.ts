@@ -17,6 +17,7 @@ import { RuntimeFlags } from "@/effect/runtime-flags"
 import {
   DELEGATION_RECORD_VERSION,
   delegationAttempts,
+  monitorDelegation,
   settleDelegation,
   type DelegationOutcome,
   type DelegationRecord,
@@ -27,6 +28,9 @@ import { Database } from "@opencode-ai/core/database/database"
 import { OpencodeXSwarmRoleTable } from "@opencode-ai/core/opencodex/sql"
 import { SwarmBriefing } from "@/opencodex/swarm-briefing"
 import { isSwarmProvider } from "@/provider/swarm-provider"
+import { SessionStatus } from "@/session/status"
+import { resolveSessionAgent } from "@/session/session-agent"
+import { ensureRunID } from "@opencode-ai/core/util/opencode-process"
 
 const log = Log.create({ service: "tool.task" })
 
@@ -34,6 +38,7 @@ export interface TaskPromptOps {
   cancel(sessionID: SessionID): Effect.Effect<void>
   resolvePromptParts(template: string): Effect.Effect<SessionPrompt.PromptInput["parts"]>
   prompt(input: SessionPrompt.PromptInput): Effect.Effect<SessionLegacy.WithParts>
+  promptAsync(input: SessionPrompt.PromptInput): Effect.Effect<void>
 }
 
 const id = "task"
@@ -80,6 +85,17 @@ function output(sessionID: SessionID, text: string) {
   return [`<task id="${sessionID}" state="completed">`, "<task_result>", text, "</task_result>", "</task>"].join("\n")
 }
 
+function monitoringOutput(input: { sessionID: SessionID; monitorID: string; checkAfter?: number }) {
+  return [
+    `<task id="${input.sessionID}" state="monitoring" monitor_id="${input.monitorID}">`,
+    "<summary>Subagent local work returned; external work is still being monitored</summary>",
+    "<task_result>",
+    `Monitoring ${input.monitorID}.${input.checkAfter ? ` Next check after ${input.checkAfter}.` : ""}`,
+    "</task_result>",
+    "</task>",
+  ].join("\n")
+}
+
 function backgroundOutput(sessionID: SessionID) {
   return [
     `<task id="${sessionID}" state="running">`,
@@ -113,13 +129,105 @@ function backgroundMessage(input: {
   ].join("\n")
 }
 
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === "object" && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined
+}
+
+function string(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined
+}
+
+function safeErrorText(error: unknown) {
+  const root = record(error)
+  const data = record(root?.data)
+  const reason = record(root?.reason)
+  const message =
+    string(data?.message) ??
+    string(reason?.message) ??
+    (error instanceof Error ? error.message : undefined) ??
+    "request failed"
+  return message
+    .replace(/\b(bearer)\s+\S+/gi, "$1 [redacted]")
+    .replace(/\b(api[_ -]?key|authorization|token|secret|password)\s*[:=]\s*[^\s,;]+/gi, "$1=[redacted]")
+    .replace(/([?&](?:api[_-]?key|token|access_token|authorization)=)[^&\s]+/gi, "$1[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500)
+}
+
+type ProviderFailure = { message: string; retryAt?: number }
+
+export function providerFailure(
+  error: unknown,
+  model: { providerID: string; modelID: string },
+): ProviderFailure | undefined {
+  const root = record(error)
+  const data = record(root?.data)
+  const reason = record(root?.reason)
+  const http = record(data?.http) ?? record(reason?.http)
+  const response = record(http?.response)
+  const metadata = record(data?.metadata) ?? record(reason?.providerMetadata)
+  const headers = record(data?.responseHeaders) ?? record(response?.headers)
+  const name = string(root?.name)
+  const kind = string(data?._tag) ?? string(reason?._tag)
+  const code = string(data?.code) ?? string(reason?.code) ?? string(metadata?.code)
+  const status =
+    typeof data?.statusCode === "number"
+      ? data.statusCode
+      : typeof response?.status === "number"
+        ? response.status
+        : undefined
+  const structured = [name, kind, code, status].filter((value) => value !== undefined).join(" ")
+  const terminal =
+    name === "ProviderAuthError" ||
+    kind === "Authentication" ||
+    kind === "QuotaExceeded" ||
+    status === 429 ||
+    status === 401 ||
+    status === 403 ||
+    /(?:insufficient_quota|quota_exceeded|monthly.*quota|provider.*budget|budget_exceeded|invalid_api_key|authentication|unauthorized|forbidden)/i.test(
+      structured,
+    ) ||
+    (!structured &&
+      /(?:quota|insufficient.?credit|billing|unauthori[sz]ed|authentication|forbidden|provider.?budget)/i.test(
+        safeErrorText(error),
+      ))
+  if (!terminal) return undefined
+  const retryAfter =
+    typeof data?.retryAfterMs === "number"
+      ? data.retryAfterMs
+      : typeof reason?.retryAfterMs === "number"
+        ? reason.retryAfterMs
+        : undefined
+  const retryHeader = Object.entries(headers ?? {}).find(([key]) => key.toLowerCase() === "retry-after")?.[1]
+  const retryAt =
+    retryAfter !== undefined
+      ? Date.now() + Math.max(0, retryAfter)
+      : retryHeader && Number.isFinite(Number(retryHeader))
+        ? Date.now() + Math.max(0, Number(retryHeader) * 1000)
+        : undefined
+  const requestID = string(http?.requestId) ?? string(metadata?.requestId) ?? string(headers?.["x-request-id"])
+  const details = [
+    kind && `kind=${kind}`,
+    code && `code=${code}`,
+    status !== undefined && `status=${status}`,
+    retryAt !== undefined && `retryAt=${retryAt}`,
+    requestID && `requestId=${requestID}`,
+  ].filter(Boolean)
+  return {
+    message: `Provider ${model.providerID}/${model.modelID}${details.length ? ` (${details.join(", ")})` : ""}: ${safeErrorText(error)}`,
+    ...(retryAt !== undefined ? { retryAt } : {}),
+  }
+}
+
 function errorText(error: unknown) {
-  if (error instanceof Error) return error.message
-  return String(error)
+  return safeErrorText(error)
 }
 
 /** What one child run produced, before it is folded into the tool result. */
-type TaskRunResult = { state: "completed" | "error"; text: string }
+type TaskRunResult = { state: "completed" | "error"; text: string; failure?: unknown }
 
 /**
  * How many delegation hops a swarm may nest.
@@ -183,6 +291,7 @@ export const TaskTool = Tool.define(
     const scope = yield* Scope.Scope
     const flags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const status = yield* SessionStatus.Service
 
     /**
      * The swarm role a delegation runs as, resolved against the swarm's own
@@ -308,12 +417,19 @@ export const TaskTool = Tool.define(
       // previous outcome, and every later write compare-and-sets on the runID
       // so a stale run can never overwrite a newer one.
       const runID = Identifier.ascending("run")
+      const childMessageID = MessageID.ascending()
       const started: DelegationRecord = {
         version: DELEGATION_RECORD_VERSION,
         runID,
         parentSessionID: ctx.sessionID,
         parentMessageID: ctx.messageID,
         ...(ctx.callID ? { toolCallID: ctx.callID } : {}),
+        ...(runInBackground ? { background: true as const } : {}),
+        ownerID: `local:${process.pid}:${ensureRunID()}:${runID}`,
+        role: next.name,
+        title: params.description,
+        mode: runInBackground ? "background" : "foreground",
+        childMessageID,
         attempt: delegationAttempts(nextSession.metadata) + 1,
         phase: "running",
         startedAt: Date.now(),
@@ -322,21 +438,20 @@ export const TaskTool = Tool.define(
       // completed child rendered as unknown - so failures are logged, not
       // silently ignored.
       const stamp = (record: DelegationRecord, expectRunID?: string) =>
-        sessions
-          .stampDelegation({ sessionID: nextSession.id, record, ...(expectRunID ? { expectRunID } : {}) })
-          .pipe(
-            Effect.catchCause((cause) =>
-              Effect.sync(() => {
-                log.error("delegation stamp failed", { sessionID: nextSession.id, runID, cause })
-                return false
-              }),
-            ),
-          )
-      const settle = (outcome: DelegationOutcome, summary?: string) =>
+        sessions.stampDelegation({ sessionID: nextSession.id, record, ...(expectRunID ? { expectRunID } : {}) }).pipe(
+          Effect.catchCause((cause) =>
+            Effect.sync(() => {
+              log.error("delegation stamp failed", { sessionID: nextSession.id, runID, cause })
+              return false
+            }),
+          ),
+        )
+      const settle = (outcome: DelegationOutcome, summary?: string, error?: string) =>
         stamp(
           settleDelegation(started, {
             outcome,
             summary,
+            ...(error ? { error } : {}),
             // Delivery starts pending only for a clean completion the parent
             // still has to durably receive; errors surface through their own
             // channels.
@@ -348,11 +463,6 @@ export const TaskTool = Tool.define(
       // stamp records user intent, even though the report text still flows
       // back to the parent.
       const cancelState = { requested: false }
-      const settleResult = (result: TaskRunResult) =>
-        cancelState.requested
-          ? settle("cancelled", result.text)
-          : settle(result.state === "error" ? "errored" : "completed", result.text)
-
       yield* stamp(started)
 
       return yield* Effect.gen(function* () {
@@ -368,7 +478,8 @@ export const TaskTool = Tool.define(
         // model comes next: a role spawning helpers of itself should run them on
         // what it is running, not on whatever its agent happens to configure.
         // Outside a swarm the agent's model keeps priority, as it always has.
-        const requested = parseModelOverride(params.model) ??
+        const requested =
+          parseModelOverride(params.model) ??
           swarmRoleModel(swarmRole) ??
           (swarm && !isSwarmProvider(caller.providerID) ? caller : undefined) ??
           next.model ??
@@ -381,7 +492,7 @@ export const TaskTool = Tool.define(
         // (the orchestrator delegating), so the fallback is the concrete model
         // that facade stands for.
         const model = isSwarmProvider(requested.providerID)
-          ? (yield* orchestratorModel(requested.modelID)) ?? next.model
+          ? ((yield* orchestratorModel(requested.modelID)) ?? next.model)
           : requested
         if (!model || isSwarmProvider(model.providerID))
           return yield* Effect.fail(
@@ -414,7 +525,7 @@ export const TaskTool = Tool.define(
         const runTask = Effect.fn("TaskTool.runTask")(function* () {
           const parts = yield* ops.resolvePromptParts(params.prompt)
           const result = yield* ops.prompt({
-            messageID: MessageID.ascending(),
+            messageID: childMessageID,
             sessionID: nextSession.id,
             model: {
               modelID: model.modelID,
@@ -427,7 +538,7 @@ export const TaskTool = Tool.define(
               // to the next layer, so a swarm member keeps the task tool even
               // when its agent does not grant it explicitly - up to the depth cap,
               // past which delegation stops rather than recursing forever.
-              ...(( swarm && childDepth < MAX_SWARM_DELEGATION_DEPTH) ||
+              ...((swarm && childDepth < MAX_SWARM_DELEGATION_DEPTH) ||
               next.permission.some((rule) => rule.permission === id)
                 ? {}
                 : { task: false }),
@@ -440,13 +551,15 @@ export const TaskTool = Tool.define(
           // the caller - that is exactly the "completed but empty" confusion.
           const report =
             result.parts
-              .flatMap((part) => (part.type === "text" && !part.synthetic && part.text.trim() ? [part.text.trim()] : []))
+              .flatMap((part) =>
+                part.type === "text" && !part.synthetic && part.text.trim() ? [part.text.trim()] : [],
+              )
               .at(-1) ?? ""
           if (result.info.role === "assistant" && result.info.error) {
-            const failure = [`The subagent failed: ${JSON.stringify(result.info.error)}`, report]
+            const failure = [`The subagent failed: ${safeErrorText(result.info.error)}`, report]
               .filter(Boolean)
               .join("\n")
-            return { state: "error", text: failure } satisfies TaskRunResult
+            return { state: "error", text: failure, failure: result.info.error } satisfies TaskRunResult
           }
           return {
             state: "completed",
@@ -454,19 +567,180 @@ export const TaskTool = Tool.define(
           } satisfies TaskRunResult
         })
 
+        const settleResult = (result: TaskRunResult) =>
+          Effect.gen(function* () {
+            const failure = result.state === "error" ? providerFailure(result.failure ?? result.text, model) : undefined
+            if (cancelState.requested) return yield* settle("cancelled", result.text)
+            if (failure)
+              yield* sessions.recordDelegationFailure({
+                sessionID: ctx.sessionID,
+                failure: {
+                  version: 1,
+                  runID,
+                  childSessionID: nextSession.id,
+                  model: `${model.providerID}/${model.modelID}`,
+                  error: failure.message,
+                  occurredAt: Date.now(),
+                  ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+                },
+              })
+            yield* settle(result.state === "error" ? "errored" : "completed", result.text, failure?.message)
+            if (!failure) return
+            // This durable parent-owned state survives local execution release.
+            yield* status.set(ctx.sessionID, {
+              type: "blocked",
+              childSessionID: nextSession.id,
+              attemptedModels: [`${model.providerID}/${model.modelID}`],
+              error: failure.message,
+              ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+            })
+          })
+        const monitoringJob = () =>
+          background
+            .list()
+            .pipe(
+              Effect.map((jobs) =>
+                jobs.find(
+                  (job) =>
+                    job.status === "running" &&
+                    job.id !== nextSession.id &&
+                    job.metadata?.parentSessionId === nextSession.id,
+                ),
+              ),
+            )
+        const monitor = Effect.fn("TaskTool.monitorBackgroundChild")(function* (job: BackgroundJob.Info) {
+          const since = Date.now()
+          const record = monitorDelegation(started, {
+            monitorID: job.id,
+            childSessionID: nextSession.id,
+            since,
+          })
+          if (!(yield* stamp(record, runID))) return false
+          yield* status.set(nextSession.id, {
+            type: "monitoring",
+            childSessionID: nextSession.id,
+            monitorID: job.id,
+            since,
+          })
+          yield* background.wait({ id: job.id }).pipe(
+            Effect.andThen((waited) => {
+              const info = waited.info
+              if (!info || info.status === "completed")
+                return status
+                  .settleMonitoring({ sessionID: nextSession.id, monitorID: job.id, status: { type: "idle" } })
+                  .pipe(Effect.andThen((won) => (won ? settle("completed") : Effect.void)))
+              if (info.status === "cancelled")
+                return status
+                  .settleMonitoring({ sessionID: nextSession.id, monitorID: job.id, status: { type: "idle" } })
+                  .pipe(Effect.andThen((won) => (won ? settle("cancelled") : Effect.void)))
+              const failure = providerFailure(info.error ?? "External monitor failed", model)
+              return status
+                .settleMonitoring({
+                  sessionID: nextSession.id,
+                  monitorID: job.id,
+                  status: failure
+                    ? {
+                        type: "blocked",
+                        childSessionID: nextSession.id,
+                        attemptedModels: [`${model.providerID}/${model.modelID}`],
+                        error: failure.message,
+                        ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+                      }
+                    : { type: "idle" },
+                })
+                .pipe(
+                  Effect.andThen((won) =>
+                    won
+                      ? failure
+                        ? settle("errored", info.error, failure.message).pipe(
+                            Effect.andThen(
+                              status.set(ctx.sessionID, {
+                                type: "blocked",
+                                childSessionID: nextSession.id,
+                                attemptedModels: [`${model.providerID}/${model.modelID}`],
+                                error: failure.message,
+                                ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+                              }),
+                            ),
+                          )
+                        : settle("errored", info.error)
+                      : Effect.void,
+                  ),
+                )
+            }),
+            Effect.catchCause((cause) =>
+              Effect.logWarning("background monitor wait failed").pipe(
+                Effect.annotateLogs({ cause: Cause.pretty(cause), jobID: job.id }),
+              ),
+            ),
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
+          return true
+        })
+        const settleFailure = (error: unknown) => {
+          const failure = providerFailure(error, model)
+          const evidence = failure
+            ? sessions.recordDelegationFailure({
+                sessionID: ctx.sessionID,
+                failure: {
+                  version: 1,
+                  runID,
+                  childSessionID: nextSession.id,
+                  model: `${model.providerID}/${model.modelID}`,
+                  error: failure.message,
+                  occurredAt: Date.now(),
+                  ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+                },
+              })
+            : Effect.void
+          return evidence.pipe(
+            Effect.andThen(settle("errored", errorText(error), failure?.message)),
+            Effect.andThen(
+              failure
+                ? status.set(ctx.sessionID, {
+                    type: "blocked",
+                    childSessionID: nextSession.id,
+                    attemptedModels: [`${model.providerID}/${model.modelID}`],
+                    error: failure.message,
+                    ...(failure.retryAt !== undefined ? { retryAt: failure.retryAt } : {}),
+                  })
+                : Effect.void,
+            ),
+          )
+        }
+
         const inject = Effect.fn("TaskTool.injectBackgroundResult")(function* (
           state: "completed" | "error",
           text: string,
         ) {
           const currentParent = yield* sessions.get(ctx.sessionID)
+          // A parent whose stored agent is not registered would make the
+          // prompt throw "Agent not found" and strand the report as a silent
+          // `failed` stamp (OpencodeX-557) - the same hole deliverReport had.
+          const parentAgent = yield* resolveSessionAgent(agent, {
+            sessionID: ctx.sessionID,
+            agent: currentParent.agent,
+          })
+          // Durable, deferred delivery (#38 Task 13). `ops.prompt` only writes
+          // the message and joins whatever turn is running; if that turn dies
+          // (2026-09-05: a 15-minute stream hang ended in ECONNRESET) nothing
+          // re-reads the report and the parent sits idle with no
+          // session_command to recover. `promptAsync` queues a command row
+          // behind the current turn, so the sweep can always find it.
           yield* ops
-            .prompt({
+            .promptAsync({
               sessionID: ctx.sessionID,
-              agent: currentParent.agent ?? ctx.agent,
+              messageID: MessageID.make(`msg_task_report_${runID}`),
+              delivery: "deferred",
+              agent: parentAgent ?? ctx.agent,
               parts: [
                 {
                   type: "text",
                   synthetic: true,
+                  // The prompt loop only answers a synthetic-only message it
+                  // recognises; this tag is how a report earns its turn.
+                  // Dropping it silently stalls every background subagent.
+                  metadata: { task_report: true },
                   text: backgroundMessage({
                     sessionID: nextSession.id,
                     description: params.description,
@@ -485,10 +759,21 @@ export const TaskTool = Tool.define(
                   sessions
                     .stampDelegationDelivery({ sessionID: nextSession.id, runID, outcome: "delivered" })
                     .pipe(Effect.ignore),
-                onFailure: () =>
-                  sessions
-                    .stampDelegationDelivery({ sessionID: nextSession.id, runID, outcome: "failed" })
-                    .pipe(Effect.ignore),
+                // Fields go through annotateLogs: a payload object passed as a
+                // log argument renders as `[object Object]` (OpencodeX-2kg).
+                onFailure: (cause) =>
+                  Effect.logError("background report delivery failed").pipe(
+                    Effect.annotateLogs({
+                      parentSessionID: ctx.sessionID,
+                      childSessionID: nextSession.id,
+                      runID,
+                      cause: Cause.pretty(cause),
+                    }),
+                    Effect.andThen(
+                      sessions.stampDelegationDelivery({ sessionID: nextSession.id, runID, outcome: "failed" }),
+                    ),
+                    Effect.ignore,
+                  ),
               }),
               Effect.forkIn(scope, { startImmediately: true }),
             )
@@ -505,11 +790,12 @@ export const TaskTool = Tool.define(
               // subagent error, defect, or interruption - nothing leaves the
               // child stamped `running` short of the process dying.
               Effect.onExit((exit) =>
-                Exit.isSuccess(exit)
+                (Exit.isSuccess(exit)
                   ? settleResult(exit.value)
                   : Cause.hasInterruptsOnly(exit.cause)
                     ? settle("cancelled")
-                    : settle("errored", errorText(Cause.squash(exit.cause))),
+                    : settleFailure(Cause.squash(exit.cause))
+                ).pipe(Effect.andThen(status.refresh(ctx.sessionID))),
               ),
               // A subagent that finished on an assistant error is a failed
               // job, not a completed one: the job state, the notification, and
@@ -520,13 +806,13 @@ export const TaskTool = Tool.define(
                     ? inject("error", result.text).pipe(Effect.andThen(Effect.fail(new Error(result.text))))
                     : inject("completed", result.text).pipe(Effect.as(result.text)),
                 onFailure: (cause) =>
-                  (Cause.hasInterruptsOnly(cause)
-                    ? Effect.void
-                    : inject("error", errorText(Cause.squash(cause)))
-                  ).pipe(Effect.andThen(Effect.failCause(cause))),
+                  (Cause.hasInterruptsOnly(cause) ? Effect.void : inject("error", errorText(Cause.squash(cause)))).pipe(
+                    Effect.andThen(Effect.failCause(cause)),
+                  ),
               }),
             ),
           })
+          yield* status.refresh(ctx.sessionID)
 
           return {
             title: params.description,
@@ -560,6 +846,14 @@ export const TaskTool = Tool.define(
                   title: params.description,
                   metadata,
                   output: output(nextSession.id, "The subagent was cancelled."),
+                }
+              }
+              const job = result.state === "completed" ? yield* monitoringJob() : undefined
+              if (job && (yield* monitor(job))) {
+                return {
+                  title: params.description,
+                  metadata: { ...metadata, monitorID: job.id },
+                  output: monitoringOutput({ sessionID: nextSession.id, monitorID: job.id }),
                 }
               }
               yield* settleResult(result)

@@ -1,3 +1,7 @@
 {
-  "warnings": 2319
+  "warnings": {
+    "darwin": 2302,
+    "linux": 2338,
+    "default": 2338
+  }
 }

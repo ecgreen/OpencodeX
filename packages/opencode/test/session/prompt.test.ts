@@ -43,6 +43,9 @@ import { SessionSummary } from "../../src/session/summary"
 import { Instruction } from "../../src/session/instruction"
 import { SessionProcessor } from "../../src/session/processor"
 import { SessionPrompt } from "../../src/session/prompt"
+import { SessionDelegationRecovery } from "../../src/session/delegation-recovery"
+import { DELEGATION_RECORD_VERSION, delegationRecord } from "../../src/session/delegation-outcome"
+import { PromptClaim } from "../../src/session/prompt-claim"
 import { SessionRevert } from "../../src/session/revert"
 import { SessionRunState } from "../../src/session/run-state"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
@@ -531,6 +534,102 @@ const boot = Effect.fn("test.boot")(function* (input?: { title?: string }) {
 
 // Loop semantics
 
+/**
+ * A user-role message whose every part is synthetic -- the shape of
+ * msg_delegation_recovery_* and task-completion injections.
+ */
+const injectSynthetic = Effect.fn("test.injectSynthetic")(function* (
+  sessionID: SessionID,
+  text: string,
+  metadata?: Record<string, unknown>,
+) {
+  const session = yield* Session.Service
+  const msg = yield* session.updateMessage({
+    id: MessageID.ascending(),
+    role: "user",
+    sessionID,
+    agent: "build",
+    model: ref,
+    time: { created: Date.now() },
+  })
+  yield* session.updatePart({
+    id: PartID.ascending(),
+    messageID: msg.id,
+    sessionID,
+    type: "text",
+    synthetic: true,
+    ...(metadata ? { metadata } : {}),
+    text,
+  })
+  return msg
+})
+
+/**
+ * Regression for the 2026-09-01 runaway. A synthetic message injected AFTER the
+ * assistant finished made `lastUser.id < lastAssistant.id` false, so the loop
+ * skipped its whole exit block -- including the AUTO_CONTINUE_LIMIT cap, which
+ * lives inside it and was therefore never reached rather than exceeded. One turn
+ * reached step=387 and emitted 288 identical assistant messages over 44 minutes.
+ * The turn must now end on the seeded assistant and produce no new ones.
+ */
+noLLMServer.instance(
+  "loop terminates when a synthetic message is injected after the assistant finished",
+  () =>
+    Effect.gen(function* () {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({ title: "Pinned" })
+      yield* seed(chat.id, { finish: "stop" })
+      yield* injectSynthetic(chat.id, "Background delegation recovery for child ses_x, run run_y.")
+
+      const result = yield* prompt.loop({ sessionID: chat.id })
+      expect(result.info.role).toBe("assistant")
+      if (result.info.role === "assistant") expect(result.info.finish).toBe("stop")
+
+      const assistants = (yield* sessions.messages({ sessionID: chat.id })).filter(
+        (m) => m.info.role === "assistant",
+      )
+      expect(assistants.length).toBe(1)
+    }),
+  { config: cfg },
+)
+
+/**
+ * The other half of the runaway fix. A background task or swarm-role report is
+ * delivered as a synthetic-only user message too, but it is tagged
+ * `task_report` by its producer and the orchestrator must answer it: on
+ * 2026-09-03 the untagged predicate made the loop exit in 27ms on every report,
+ * so background Goombas finished and nobody ever read their results. The tagged
+ * message earns exactly one model turn, and a second loop call adds nothing.
+ */
+it.instance("loop answers a tagged background task report exactly once", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    yield* seed(chat.id, { finish: "stop" })
+    const wake = yield* injectSynthetic(
+      chat.id,
+      '<task id="ses_child" state="completed">\n<task_result>\nLUNA\n</task_result>\n</task>',
+      { task_report: true },
+    )
+    yield* llm.text("acknowledged")
+
+    const result = yield* prompt.loop({ sessionID: chat.id })
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.parentID).toBe(wake.id)
+    expect(yield* llm.hits).toHaveLength(1)
+
+    // Answered once: the report is now behind an assistant reply, so the next
+    // loop has nothing to do and must not call the model again.
+    yield* prompt.loop({ sessionID: chat.id })
+    expect(yield* llm.hits).toHaveLength(1)
+    const assistants = (yield* sessions.messages({ sessionID: chat.id })).filter((m) => m.info.role === "assistant")
+    expect(assistants.length).toBe(2)
+  }),
+)
+
 noLLMServer.instance(
   "loop exits immediately when last assistant has stop finish",
   () =>
@@ -574,6 +673,348 @@ it.instance("promptAsync persists its message and execution intent before return
     ).toBe(true)
 
     yield* llm.wait(1)
+    yield* prompt.cancel(chat.id)
+  }),
+)
+
+it.instance("notifies registered cancellation observers until they unregister", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const first = yield* sessions.create({})
+    const second = yield* sessions.create({})
+    const cancelled: string[] = []
+    const unregister = yield* prompt.onCancel((sessionID) => Effect.sync(() => cancelled.push(sessionID)))
+
+    yield* prompt.cancel(first.id)
+    expect(cancelled).toEqual([first.id])
+    yield* unregister
+    yield* prompt.cancel(second.id)
+    expect(cancelled).toEqual([first.id])
+  }),
+)
+
+it.instance("promptAsync retains one deterministic deferred report command through queued recovery", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    // Pinned title: a default-titled session forks a title-generator request
+    // off its first turn, and that second hit raced `llm.calls` below (2 vs 1
+    // on CI). With no title request, every hit is the turn's own call.
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const reportID = MessageID.make("msg_delegation_recovery_run_durable")
+    yield* llm.hang
+
+    yield* prompt.promptAsync({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "first" }] })
+    yield* llm.wait(1)
+    const report = {
+      sessionID: chat.id,
+      messageID: reportID,
+      model: ref,
+      delivery: "deferred" as const,
+      parts: [{ type: "text" as const, synthetic: true, metadata: { task_report: true }, text: "report" }],
+    }
+    yield* prompt.promptAsync(report)
+
+    const command = () =>
+      db
+        .select()
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.message_id, reportID))
+        .get()
+        .pipe(Effect.orDie)
+    expect((yield* command())?.status).toMatch(/queued|running/)
+    expect(
+      (yield* db
+        .select()
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.message_id, reportID))
+        .all()
+        .pipe(Effect.orDie)).map((row) => row.message_id),
+    ).toEqual([reportID])
+
+    const message = (yield* sessions.messages({ sessionID: chat.id })).filter((item) => item.info.id === reportID)
+    expect(message).toHaveLength(1)
+    expect(message[0]?.parts).toMatchObject([{ metadata: { task_report: true }, text: "report" }])
+    // A restart repeats delivery only after the first call durably persisted
+    // its command, so this must not add another message, part, or command.
+    yield* prompt.promptAsync(report)
+    expect(
+      (yield* db
+        .select()
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.message_id, reportID))
+        .all()
+        .pipe(Effect.orDie)).map((row) => row.message_id),
+    ).toEqual([reportID])
+    expect(yield* llm.calls).toBe(1)
+    yield* prompt.cancel(chat.id)
+  }),
+)
+
+it.instance(
+  "promptAsync pins each deferred provider turn to its durable message",
+  () =>
+    Effect.gen(function* () {
+      const { llm } = yield* useServerConfig(providerCfg)
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { db } = yield* Database.Service
+      const gate = yield* Deferred.make<void>()
+      const chat = yield* sessions.create({
+        title: "Pinned",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+
+      yield* llm.hold("first complete", deferredAsPromise(gate))
+      yield* llm.tool("glob", { pattern: "**/*.txt" })
+      yield* llm.text("second complete")
+      yield* llm.text("third complete")
+
+      const firstID = MessageID.ascending()
+      yield* prompt.promptAsync({
+        sessionID: chat.id,
+        messageID: firstID,
+        model: ref,
+        parts: [{ type: "text", text: "first report" }],
+      })
+      yield* llm.wait(1)
+
+      const secondID = MessageID.ascending()
+      const thirdID = MessageID.ascending()
+      const second = {
+        sessionID: chat.id,
+        messageID: secondID,
+        model: ref,
+        delivery: "deferred" as const,
+        parts: [{ type: "text" as const, synthetic: true, metadata: { task_report: true }, text: "second report" }],
+      }
+      const third = {
+        sessionID: chat.id,
+        messageID: thirdID,
+        model: ref,
+        delivery: "deferred" as const,
+        parts: [{ type: "text" as const, synthetic: true, metadata: { task_report: true }, text: "third report" }],
+      }
+      yield* prompt.promptAsync(second)
+      yield* prompt.promptAsync(third)
+      yield* Deferred.succeed(gate, void 0)
+
+      const settled = (messageID: MessageID) =>
+        pollWithTimeout(
+          db
+            .select({ status: SessionCommandTable.status })
+            .from(SessionCommandTable)
+            .where(eq(SessionCommandTable.message_id, messageID))
+            .get()
+            .pipe(
+              Effect.orDie,
+              Effect.map((command) => (command?.status === "succeeded" ? true : undefined)),
+            ),
+          `command ${messageID} did not settle`,
+        )
+      yield* settled(firstID)
+      yield* settled(secondID)
+      yield* settled(thirdID)
+
+      yield* pollWithTimeout(
+        llm.calls.pipe(Effect.map((calls) => (calls === 4 ? true : undefined))),
+        "provider did not receive every pinned turn",
+      )
+
+      yield* pollWithTimeout(
+        db
+          .select({ status: SessionCommandTable.status })
+          .from(SessionCommandTable)
+          .where(eq(SessionCommandTable.session_id, chat.id))
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((commands) =>
+              commands.length === 3 && commands.every((command) => command.status === "succeeded") ? true : undefined,
+            ),
+          ),
+        "deferred provider turns did not settle",
+      )
+
+      const messages = yield* sessions.messages({ sessionID: chat.id })
+      const parents = messages.flatMap((message) => (message.info.role === "assistant" ? [message.info.parentID] : []))
+      expect(parents).toEqual([firstID, secondID, secondID, thirdID])
+
+      const inputs = (yield* llm.inputs).map((input) => JSON.stringify(input.messages))
+      expect(inputs).toHaveLength(4)
+      expect(inputs[1]).toContain("second report")
+      expect(inputs[1]).not.toContain("third report")
+      expect(inputs[2]).toContain("second report")
+      expect(inputs[2]).not.toContain("third report")
+      expect(inputs[3]).toContain("third report")
+    }),
+  15_000,
+)
+
+it.instance("claimed provider turn fails closed when its user message is absent", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+
+    const exit = yield* prompt
+      .loop({ sessionID: chat.id, messageID: MessageID.make("msg_missing_claimed_root") })
+      .pipe(Effect.exit)
+
+    expect(Exit.isFailure(exit)).toBe(true)
+    if (Exit.isFailure(exit)) {
+      expect(Cause.pretty(exit.cause)).toContain("Claimed user message msg_missing_claimed_root is missing")
+    }
+    expect(yield* llm.calls).toBe(0)
+  }),
+)
+
+it.instance("claimed provider turn excludes a foreign compaction continuation", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const chat = yield* sessions.create({ title: "Pinned" })
+    const claimed = yield* user(chat.id, "claimed report")
+    const foreign = yield* sessions.updateMessage({
+      id: MessageID.ascending(),
+      role: "user",
+      sessionID: chat.id,
+      agent: "build",
+      model: ref,
+      time: { created: Date.now() + 1 },
+    })
+    yield* sessions.updatePart({
+      id: PartID.ascending(),
+      messageID: foreign.id,
+      sessionID: chat.id,
+      type: "text",
+      text: "foreign continuation",
+      synthetic: true,
+      metadata: { compaction_continue: true },
+    })
+    yield* sessions.updateMessage({
+      id: MessageID.ascending(),
+      parentID: foreign.id,
+      role: "assistant",
+      mode: "build",
+      agent: "build",
+      path: { cwd: "/tmp", root: "/tmp" },
+      cost: 0,
+      tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+      modelID: ref.modelID,
+      providerID: ref.providerID,
+      time: { created: Date.now() + 2, completed: Date.now() + 2 },
+      finish: "stop",
+      sessionID: chat.id,
+    })
+    yield* llm.text("claimed result")
+
+    const result = yield* prompt.loop({ sessionID: chat.id, messageID: claimed.id })
+
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.parentID).toBe(claimed.id)
+    expect(result.parts.some((part) => part.type === "text" && part.text === "claimed result")).toBe(true)
+    expect(yield* llm.calls).toBe(1)
+    expect(JSON.stringify((yield* llm.inputs)[0]?.messages)).not.toContain("foreign continuation")
+  }),
+)
+
+it.instance("recovery stamps delivery when real promptAsync finds a succeeded report command", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const parent = yield* sessions.create({})
+    const messageID = MessageID.make("msg_delegation_recovery_run_succeeded")
+    yield* prompt.promptAsync({
+      sessionID: parent.id,
+      messageID,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", synthetic: true, metadata: { task_report: true }, text: "persisted report" }],
+    })
+    const child = yield* sessions.create({ parentID: parent.id })
+    yield* sessions.stampDelegation({
+      sessionID: child.id,
+      record: {
+        version: DELEGATION_RECORD_VERSION,
+        runID: "run_succeeded",
+        parentSessionID: parent.id,
+        attempt: 1,
+        phase: "settled",
+        outcome: "completed",
+        startedAt: 1,
+        completedAt: 2,
+        mode: "background",
+        deliveryOutcome: "pending",
+        summary: "persisted report",
+      },
+    })
+    const recovery = yield* SessionDelegationRecovery.make({
+      database,
+      sessions,
+      notify: (input) =>
+        prompt.promptAsync({
+          sessionID: input.sessionID,
+          messageID: input.messageID,
+          model: ref,
+          noReply: input.noReply,
+          parts: [{ type: "text", synthetic: true, metadata: { task_report: true }, text: input.text }],
+        }).pipe(Effect.orDie),
+      refresh: () => Effect.void,
+    })
+    yield* recovery.recover()
+    expect(
+      yield* database.db.select().from(SessionCommandTable).where(eq(SessionCommandTable.message_id, messageID)).all().pipe(Effect.orDie),
+    ).toHaveLength(1)
+    expect((yield* sessions.messages({ sessionID: parent.id })).filter((message) => message.info.id === messageID)).toHaveLength(1)
+    expect(yield* llm.calls).toBe(0)
+    expect(delegationRecord((yield* sessions.get(child.id)).metadata)?.deliveryOutcome).toBe("delivered")
+  }),
+)
+
+it.instance("cancelQueued withdraws a waiting message and leaves running turns to abort", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const chat = yield* sessions.create({})
+    yield* llm.hang
+
+    // First message occupies the session; the second waits behind it.
+    yield* prompt.promptAsync({ sessionID: chat.id, model: ref, parts: [{ type: "text", text: "running one" }] })
+    yield* llm.wait(1)
+    const queuedID = MessageID.ascending()
+    yield* prompt.promptAsync({
+      sessionID: chat.id,
+      messageID: queuedID,
+      model: ref,
+      parts: [{ type: "text", text: "please ignore me" }],
+    })
+
+    expect(yield* prompt.cancelQueued({ sessionID: chat.id, messageID: queuedID })).toBe("cancelled")
+    const cancelled = yield* db
+      .select()
+      .from(SessionCommandTable)
+      .where(eq(SessionCommandTable.message_id, queuedID))
+      .get()
+      .pipe(Effect.orDie)
+    expect(cancelled?.status).toBe("cancelled")
+    // The text stays in the transcript but is marked ignored, so no later
+    // turn acts on an instruction the human took back.
+    const withdrawn = (yield* sessions.messages({ sessionID: chat.id })).find((message) => message.info.id === queuedID)
+    expect(withdrawn?.parts.every((part) => part.type !== "text" || part.ignored === true)).toBe(true)
+    // Cancelling twice is not an error, and a message nobody queued is missing.
+    expect(yield* prompt.cancelQueued({ sessionID: chat.id, messageID: queuedID })).toBe("settled")
+    expect(yield* prompt.cancelQueued({ sessionID: chat.id, messageID: MessageID.ascending() })).toBe("missing")
+
     yield* prompt.cancel(chat.id)
   }),
 )
@@ -915,7 +1356,7 @@ it.instance("recover launches an accepted queued prompt intent", () =>
       parts: [{ type: "text", text: "recover async" }],
     })
     const session = yield* db.select().from(SessionTable).where(eq(SessionTable.id, chat.id)).get().pipe(Effect.orDie)
-    if (!session) return yield* Effect.die(new Error("missing session row"))
+    if (!session) throw new Error("missing session row")
     const now = Date.now()
     yield* db
       .transaction(
@@ -961,6 +1402,417 @@ it.instance("recover launches an accepted queued prompt intent", () =>
         .get()
         .pipe(Effect.orDie),
     ).toEqual({ status: "running" })
+    yield* prompt.cancel(chat.id)
+  }),
+)
+
+it.instance("command heartbeat extends its lease from the current clock", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const events = yield* EventV2Bridge.Service
+    const scope = yield* Effect.scope
+    const chat = yield* sessions.create({})
+    const message = yield* prompt.prompt({
+      sessionID: chat.id,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "heartbeat lease" }],
+    })
+    const session = yield* database.db
+      .select()
+      .from(SessionTable)
+      .where(eq(SessionTable.id, chat.id))
+      .get()
+      .pipe(Effect.orDie)
+    if (!session) throw new Error("missing session row")
+    const clock = { current: 1_000 }
+    const claim = yield* PromptClaim.make({
+      database,
+      events,
+      scope,
+      commandLeaseMillis: 90,
+      clock: () => clock.current,
+      loop: () => Effect.never,
+    })
+    yield* database.db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_heartbeat_lease",
+        session_id: chat.id,
+        message_id: message.info.id,
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "queued",
+        time_created: clock.current,
+        time_updated: clock.current,
+      })
+      .run()
+      .pipe(Effect.orDie)
+
+    yield* claim.launchCommand("sec_heartbeat_lease")
+    const initial = yield* pollWithTimeout(
+      database.db
+        .select({ status: SessionCommandTable.status, lease: SessionCommandTable.lease_expires_at })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_heartbeat_lease"))
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((command) => (command?.status === "running" && command.lease ? command : undefined)),
+        ),
+      "command was not claimed",
+    )
+    clock.current = 2_000
+    const extended = yield* pollWithTimeout(
+      database.db
+        .select({ lease: SessionCommandTable.lease_expires_at })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_heartbeat_lease"))
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((command) => (command?.lease && command.lease > initial.lease! ? command : undefined)),
+        ),
+      "command heartbeat did not extend the lease",
+    )
+
+    expect(initial.lease).toBe(1_090)
+    expect(extended.lease).toBe(2_090)
+  }),
+)
+
+it.instance("preserves live reservations and fences stale Claude offers", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const events = yield* EventV2Bridge.Service
+    const scope = yield* Effect.scope
+    const chat = yield* sessions.create({})
+    const message = yield* prompt.prompt({
+      sessionID: chat.id,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "durable steering" }],
+    })
+    const session = yield* database.db
+      .select()
+      .from(SessionTable)
+      .where(eq(SessionTable.id, chat.id))
+      .get()
+      .pipe(Effect.orDie)
+    if (!session) throw new Error("missing session row")
+    const claim = yield* PromptClaim.make({ database, events, scope, loop: () => Effect.never })
+    const now = Date.now()
+    yield* database.db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_live_parent",
+        session_id: chat.id,
+        message_id: MessageID.ascending(),
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "running",
+        owner_id: "remote:live-parent",
+        claim_generation: 1,
+        lease_expires_at: now + 60_000,
+        time_created: now - 1,
+        time_updated: now,
+      })
+      .run()
+      .pipe(Effect.orDie)
+    yield* database.db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_unoffered_live",
+        session_id: chat.id,
+        message_id: message.info.id,
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "queued",
+        adopted_by: "sec_live_parent",
+        adopted_generation: 1,
+        offer_ordinal: 2,
+        time_created: now,
+        time_updated: now,
+      })
+      .run()
+      .pipe(Effect.orDie)
+
+    expect(yield* claim.claimCommandTurn("sec_unoffered_live")).toEqual({ state: "waiting" })
+    expect(
+      yield* database.db
+        .select({ owner: SessionCommandTable.adopted_by, generation: SessionCommandTable.adopted_generation })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ owner: "sec_live_parent", generation: 1 })
+
+    yield* database.db
+      .update(SessionCommandTable)
+      .set({ adopted_generation: 2 })
+      .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+      .run()
+      .pipe(Effect.orDie)
+    // A reservation from a different parent generation is stale.
+    expect(yield* claim.claimCommandTurn("sec_unoffered_live")).toEqual({ state: "waiting" })
+    expect(
+      yield* database.db
+        .select({ owner: SessionCommandTable.adopted_by, generation: SessionCommandTable.adopted_generation })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ owner: null, generation: null })
+
+    yield* database.db
+      .update(SessionCommandTable)
+      .set({ adopted_by: "sec_missing_parent", adopted_generation: 1 })
+      .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+      .run()
+      .pipe(Effect.orDie)
+    expect(yield* claim.claimCommandTurn("sec_unoffered_live")).toEqual({ state: "waiting" })
+    expect(
+      yield* database.db
+        .select({ owner: SessionCommandTable.adopted_by, generation: SessionCommandTable.adopted_generation })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ owner: null, generation: null })
+
+    yield* database.db
+      .update(SessionCommandTable)
+      .set({ adopted_by: "sec_live_parent", adopted_generation: 1, offer_ordinal: 2, offered_at: now })
+      .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+      .run()
+      .pipe(Effect.orDie)
+    expect(yield* claim.claimCommandTurn("sec_unoffered_live")).toEqual({ state: "waiting" })
+    expect(
+      yield* database.db
+        .select({ status: SessionCommandTable.status, offeredAt: SessionCommandTable.offered_at })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ status: "queued", offeredAt: now })
+
+    yield* database.db
+      .update(SessionCommandTable)
+      .set({ lease_expires_at: now - 1 })
+      .where(eq(SessionCommandTable.id, "sec_live_parent"))
+      .run()
+      .pipe(Effect.orDie)
+    expect(yield* claim.claimCommandTurn("sec_unoffered_live")).toEqual({ state: "done" })
+    expect(
+      yield* database.db
+        .select({ status: SessionCommandTable.status, error: SessionCommandTable.error })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_unoffered_live"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ status: "failed", error: "Live Claude offer outcome is unknown after recovery." })
+  }),
+)
+
+it.instance("allows cancellation through a live reservation only before its offer fence", () =>
+  Effect.gen(function* () {
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const database = yield* Database.Service
+    const events = yield* EventV2Bridge.Service
+    const scope = yield* Effect.scope
+    const chat = yield* sessions.create({})
+    const message = yield* prompt.prompt({
+      sessionID: chat.id,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "cancel durable steering" }],
+    })
+    const session = yield* database.db
+      .select()
+      .from(SessionTable)
+      .where(eq(SessionTable.id, chat.id))
+      .get()
+      .pipe(Effect.orDie)
+    if (!session) throw new Error("missing session row")
+    const claim = yield* PromptClaim.make({ database, events, scope, loop: () => Effect.never })
+    const now = Date.now()
+    yield* database.db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_cancellable_live",
+        session_id: chat.id,
+        message_id: message.info.id,
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "queued",
+        adopted_by: "local:live:prompt",
+        adopted_generation: 1,
+        offer_ordinal: 1,
+        time_created: now,
+        time_updated: now,
+      })
+      .run()
+      .pipe(Effect.orDie)
+    expect(yield* claim.cancelCommand({ sessionID: chat.id, messageID: message.info.id })).toBe("cancelled")
+
+    yield* database.db
+      .update(SessionCommandTable)
+      .set({ status: "queued", completed_at: null, offered_at: now })
+      .where(eq(SessionCommandTable.id, "sec_cancellable_live"))
+      .run()
+      .pipe(Effect.orDie)
+    expect(yield* claim.cancelCommand({ sessionID: chat.id, messageID: message.info.id })).toBe("running")
+
+    for (const status of ["succeeded", "failed", "cancelled"] as const) {
+      yield* database.db
+        .update(SessionCommandTable)
+        .set({ status, completed_at: now })
+        .where(eq(SessionCommandTable.id, "sec_cancellable_live"))
+        .run()
+        .pipe(Effect.orDie)
+      expect(yield* claim.cancelCommand({ sessionID: chat.id, messageID: message.info.id })).toBe("settled")
+    }
+  }),
+)
+
+it.instance("foreign command recovers after its lease expires", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const chat = yield* sessions.create({})
+    const message = yield* prompt.prompt({
+      sessionID: chat.id,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "owned by another process" }],
+    })
+    const session = yield* db.select().from(SessionTable).where(eq(SessionTable.id, chat.id)).get().pipe(Effect.orDie)
+    if (!session) return yield* Effect.die(new Error("missing session row"))
+    const now = Date.now()
+    yield* db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_foreign_lease",
+        session_id: chat.id,
+        message_id: message.info.id,
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "running",
+        owner_id: "local:999999:prompt:foreign",
+        claim_generation: 1,
+        lease_expires_at: now + 60_000,
+        started_at: now,
+        time_created: now,
+        time_updated: now,
+      })
+      .run()
+      .pipe(Effect.orDie)
+
+    yield* prompt.recover()
+    expect(yield* llm.hits).toHaveLength(0)
+    expect(
+      yield* db
+        .select({ owner: SessionCommandTable.owner_id, generation: SessionCommandTable.claim_generation })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_foreign_lease"))
+        .get()
+        .pipe(Effect.orDie),
+    ).toEqual({ owner: "local:999999:prompt:foreign", generation: 1 })
+
+    yield* llm.text("recovered once")
+    yield* db
+      .update(SessionCommandTable)
+      .set({ lease_expires_at: Date.now() - 1 })
+      .where(eq(SessionCommandTable.id, "sec_foreign_lease"))
+      .run()
+      .pipe(Effect.orDie)
+    yield* prompt.recover()
+    yield* llm.wait(1)
+    yield* pollWithTimeout(
+      db
+        .select({ status: SessionCommandTable.status, generation: SessionCommandTable.claim_generation })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.id, "sec_foreign_lease"))
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((command) => (command?.status === "succeeded" && command.generation === 2 ? command : undefined)),
+        ),
+      "expired foreign command did not recover",
+    )
+  }),
+)
+
+it.instance("promptAsync reclaims a predecessor after its foreign lease expires", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const { db } = yield* Database.Service
+    const chat = yield* sessions.create({})
+    yield* llm.hang
+    const message = yield* prompt.prompt({
+      sessionID: chat.id,
+      model: ref,
+      noReply: true,
+      parts: [{ type: "text", text: "claimed by a process that exited" }],
+    })
+    const session = yield* db.select().from(SessionTable).where(eq(SessionTable.id, chat.id)).get().pipe(Effect.orDie)
+    if (!session) return yield* Effect.die(new Error("missing session row"))
+    const now = Date.now()
+    yield* db
+      .insert(SessionCommandTable)
+      .values({
+        id: "sec_expired_predecessor",
+        session_id: chat.id,
+        message_id: message.info.id,
+        project_id: session.project_id,
+        directory: session.directory,
+        status: "running",
+        owner_id: "local:999999:prompt:dead",
+        claim_generation: 1,
+        lease_expires_at: now + 60_000,
+        started_at: now - 60_000,
+        time_created: now - 60_000,
+        time_updated: now - 1,
+      })
+      .run()
+      .pipe(Effect.orDie)
+
+    yield* prompt.promptAsync({
+      sessionID: chat.id,
+      model: ref,
+      parts: [{ type: "text", text: "new prompt" }],
+    })
+    expect(yield* llm.hits).toHaveLength(0)
+    yield* db
+      .update(SessionCommandTable)
+      .set({ lease_expires_at: Date.now() - 1 })
+      .where(eq(SessionCommandTable.id, "sec_expired_predecessor"))
+      .run()
+      .pipe(Effect.orDie)
+    yield* prompt.recover()
+    yield* llm.wait(1)
+
+    const reclaimed = yield* db
+      .select({
+        status: SessionCommandTable.status,
+        owner: SessionCommandTable.owner_id,
+        generation: SessionCommandTable.claim_generation,
+      })
+      .from(SessionCommandTable)
+      .where(eq(SessionCommandTable.id, "sec_expired_predecessor"))
+      .get()
+      .pipe(Effect.orDie)
+    expect(reclaimed).toMatchObject({ status: "running", generation: 2 })
+    expect(reclaimed?.owner).not.toBe("local:999999:prompt:dead")
     yield* prompt.cancel(chat.id)
   }),
 )
@@ -1025,6 +1877,7 @@ it.instance("loop compacts and resumes after provider context overflow", () =>
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const events = yield* EventV2Bridge.Service
+    const { db } = yield* Database.Service
     const chat = yield* sessions.create({
       title: "Pinned",
       permission: [{ permission: "*", pattern: "*", action: "allow" }],
@@ -1038,21 +1891,37 @@ it.instance("loop compacts and resumes after provider context overflow", () =>
     })
     yield* Effect.addFinalizer(() => off)
 
-    yield* prompt.prompt({
-      sessionID: chat.id,
-      agent: "build",
-      noReply: true,
-      parts: [{ type: "text", text: "continue after compaction" }],
-    })
     yield* llm.error(400, { type: "error", error: { code: "context_length_exceeded" } })
     yield* llm.text("summary")
     yield* llm.text("resumed")
+    const messageID = MessageID.ascending()
+    yield* prompt.promptAsync({
+      sessionID: chat.id,
+      messageID,
+      agent: "build",
+      parts: [{ type: "text", text: "continue after compaction" }],
+    })
+    yield* pollWithTimeout(
+      db
+        .select({ status: SessionCommandTable.status })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.message_id, messageID))
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((command) => (command?.status === "succeeded" ? true : undefined)),
+        ),
+      "anchored compaction command did not settle",
+    )
 
-    const result = yield* prompt.loop({ sessionID: chat.id })
     const messages = yield* sessions.messages({ sessionID: chat.id })
+    const result = messages.findLast(
+      (message) =>
+        message.info.role === "assistant" &&
+        message.parts.some((part) => part.type === "text" && part.text === "resumed"),
+    )
 
-    expect(result.info.role).toBe("assistant")
-    expect(result.parts.some((part) => part.type === "text" && part.text === "resumed")).toBe(true)
+    expect(result?.info.role).toBe("assistant")
     expect(messages.some((message) => message.info.role === "assistant" && message.info.summary)).toBe(true)
     expect(yield* llm.hits).toHaveLength(3)
     expect(errors).toEqual([])
@@ -1092,28 +1961,45 @@ it.instance("loop auto-continues an empty stop finish when todos are unfinished"
     const prompt = yield* SessionPrompt.Service
     const sessions = yield* Session.Service
     const todo = yield* Todo.Service
+    const { db } = yield* Database.Service
     const session = yield* sessions.create({
       title: "Prompt provider unfinished",
       permission: [{ permission: "*", pattern: "*", action: "allow" }],
     })
 
-    yield* prompt.prompt({
-      sessionID: session.id,
-      agent: "build",
-      noReply: true,
-      parts: [{ type: "text", text: "do the task" }],
-    })
     yield* todo.update({
       sessionID: session.id,
       todos: [{ content: "finish the task", status: "pending", priority: "high" }],
     })
     yield* llm.push(reply().stop())
     yield* llm.text("resumed")
+    const messageID = MessageID.ascending()
+    yield* prompt.promptAsync({
+      sessionID: session.id,
+      messageID,
+      agent: "build",
+      parts: [{ type: "text", text: "do the task" }],
+    })
+    yield* pollWithTimeout(
+      db
+        .select({ status: SessionCommandTable.status })
+        .from(SessionCommandTable)
+        .where(eq(SessionCommandTable.message_id, messageID))
+        .get()
+        .pipe(
+          Effect.orDie,
+          Effect.map((command) => (command?.status === "succeeded" ? true : undefined)),
+        ),
+      "anchored auto-continuation command did not settle",
+    )
 
-    const result = yield* prompt.loop({ sessionID: session.id })
+    const result = (yield* sessions.messages({ sessionID: session.id })).findLast(
+      (message) =>
+        message.info.role === "assistant" &&
+        message.parts.some((part) => part.type === "text" && part.text === "resumed"),
+    )
     expect(yield* llm.calls).toBe(2)
-    expect(result.info.role).toBe("assistant")
-    expect(result.parts.some((part) => part.type === "text" && part.text === "resumed")).toBe(true)
+    expect(result?.info.role).toBe("assistant")
   }),
 )
 
@@ -1214,6 +2100,33 @@ it.instance("static loop consumes queued replies across turns", () =>
 
     expect(yield* llm.hits).toHaveLength(2)
     expect(yield* llm.pending).toBe(0)
+  }),
+)
+
+it.instance("loop exits when an assistant ID sorts before its parent after wrap", () =>
+  Effect.gen(function* () {
+    const { llm } = yield* useServerConfig(providerCfg)
+    const prompt = yield* SessionPrompt.Service
+    const sessions = yield* Session.Service
+    const session = yield* sessions.create({
+      title: "Wrapped message ID",
+      permission: [{ permission: "*", pattern: "*", action: "allow" }],
+    })
+    const messageID = MessageID.make("msg_ffffffffffff00000000000000")
+    yield* prompt.prompt({
+      sessionID: session.id,
+      messageID,
+      agent: "build",
+      noReply: true,
+      parts: [{ type: "text", text: "hello" }],
+    })
+    yield* llm.text("world")
+
+    const result = yield* prompt.loop({ sessionID: session.id })
+
+    expect(yield* llm.calls).toBe(1)
+    expect(result.info.role).toBe("assistant")
+    if (result.info.role === "assistant") expect(result.info.parentID).toBe(messageID)
   }),
 )
 
@@ -1432,6 +2345,76 @@ it.instance(
       yield* Fiber.await(fiber)
     }),
   10_000,
+)
+
+unix(
+  "a foreground delegation that outlives the stream idle timeout returns its real report",
+  () =>
+    Effect.gen(function* () {
+      const idleTimeout = 250
+      const { dir, llm } = yield* useServerConfig((url) => ({
+        ...providerCfg(url),
+        // the delegation as a whole (several child turns) runs well past
+        // 6x a 250ms idle bound; the in-flight ceiling under test elsewhere
+        // must not be what ends it here
+        experimental: { stream_idle_timeout: idleTimeout, tool_inflight_timeout: 30_000 },
+      }))
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const chat = yield* sessions.create({
+        title: "Long delegation",
+        permission: [{ permission: "*", pattern: "*", action: "allow" }],
+      })
+
+      // Parent: one foreground task call. While the child works, the parent's
+      // provider is silent - the task tool executes inside the stream loop.
+      yield* llm.tool("task", { description: "long child", prompt: "take your time", subagent_type: "general" })
+      // Child: three shell waits, each well inside the idle bound so the child
+      // itself is never idle, whose sum outlives the parent's bound.
+      for (let i = 0; i < 3; i++) {
+        yield* llm.tool("bash", { command: "sleep 0.15", description: "wait", workdir: path.resolve(dir) })
+      }
+      yield* llm.text("child report after the bound")
+      yield* llm.text("parent done")
+      yield* user(chat.id, "delegate")
+
+      const result = yield* prompt.loop({ sessionID: chat.id })
+
+      const msgs = yield* MessageV2.filterCompactedEffect(chat.id)
+      const delegating = msgs.find(
+        (item) =>
+          item.info.role === "assistant" && item.parts.some((part) => part.type === "tool" && part.tool === "task"),
+      )
+      expect(delegating?.info.role).toBe("assistant")
+      if (!delegating || delegating.info.role !== "assistant") return
+      const task = completedTool(delegating.parts)
+      if (!task) return
+      expect(task.state.output).not.toContain("The subagent was cancelled")
+      expect(task.state.output).toContain("child report after the bound")
+      expect(task.state.time.end - task.state.time.start).toBeGreaterThan(idleTimeout)
+      expect(delegating.info.error).toBeUndefined()
+
+      expect(result.info.role).toBe("assistant")
+      if (result.info.role !== "assistant") return
+      expect(result.info.error).toBeUndefined()
+      expect(result.parts.some((part) => part.type === "text" && part.text === "parent done")).toBe(true)
+
+      const childID = task.state.metadata?.sessionId
+      expect(typeof childID).toBe("string")
+      if (typeof childID !== "string") return
+      const child = yield* sessions.get(SessionID.make(childID))
+      expect(delegationRecord(child.metadata)).toMatchObject({ phase: "settled", outcome: "completed" })
+      const childTurns = (yield* sessions.messages({ sessionID: child.id })).filter(
+        (message) => message.info.role === "assistant",
+      )
+      expect(childTurns.length).toBeGreaterThan(0)
+      for (const turn of childTurns) {
+        if (turn.info.role === "assistant") expect(turn.info.error).toBeUndefined()
+      }
+      expect(yield* llm.calls).toBe(6)
+    }),
+  { git: true },
+  30_000,
 )
 
 it.instance(
@@ -3219,6 +4202,8 @@ it.instance("a swarm with a Claude Code orchestrator routes to the CLI driver, n
 )
 
 const claimedClaudeTurns: Array<{ input?: number; context?: number }> = []
+const claudeDriverResult = (input: { parentMessageID: string; sessionID: string }) =>
+  ({ info: { id: input.parentMessageID, sessionID: input.sessionID }, parts: [] }) as never
 const claimingDriver = Layer.succeed(
   OpencodeXClaudeDriver.Service,
   OpencodeXClaudeDriver.Service.of({
@@ -3226,11 +4211,121 @@ const claimingDriver = Layer.succeed(
       Effect.gen(function* () {
         const execution = yield* SessionStatus.ExecutionGeneration
         claimedClaudeTurns.push({ input: input.executionGeneration, context: execution?.generation })
-        return { info: { id: input.parentMessageID, sessionID: input.sessionID }, parts: [] } as never
+        return claudeDriverResult(input)
       }),
   }),
 )
 const claimDriverIt = testEffect(Layer.mergeAll(TestLLMServer.layer, makePrompt({ claudeDriver: claimingDriver })))
+
+const routeFenceReservations: Array<OpencodeXClaudeDriver.LiveQueueOffer | undefined> = []
+const routeFenceDriver = Layer.succeed(
+  OpencodeXClaudeDriver.Service,
+  OpencodeXClaudeDriver.Service.of({
+    runTurn: (input) =>
+      Effect.gen(function* () {
+        routeFenceReservations.push(input.liveQueue ? yield* input.liveQueue.reserve() : undefined)
+        return claudeDriverResult(input)
+      }),
+  }),
+)
+const routeFenceIt = testEffect(Layer.mergeAll(TestLLMServer.layer, makePrompt({ claudeDriver: routeFenceDriver })))
+
+routeFenceIt.instance("leaves a differently configured Claude effort at the FIFO head", () =>
+  Effect.gen(function* () {
+    const previous = process.env.OPENCODE_CLAUDE_LIVE_QUEUE
+    process.env.OPENCODE_CLAUDE_LIVE_QUEUE = "1"
+    try {
+      const prompt = yield* SessionPrompt.Service
+      const sessions = yield* Session.Service
+      const { db } = yield* Database.Service
+      const chat = yield* sessions.create({})
+      const parent = yield* prompt.prompt({
+        sessionID: chat.id,
+        model: { providerID: ProviderV2.ID.make("claude-code"), modelID: ProviderV2.ModelID.make("sonnet") },
+        variant: "low",
+        noReply: true,
+        parts: [{ type: "text", text: "parent" }],
+      })
+      const incompatible = yield* prompt.prompt({
+        sessionID: chat.id,
+        model: { providerID: ProviderV2.ID.make("claude-code"), modelID: ProviderV2.ModelID.make("sonnet") },
+        variant: "high",
+        noReply: true,
+        parts: [{ type: "text", text: "high effort" }],
+      })
+      const compatible = yield* prompt.prompt({
+        sessionID: chat.id,
+        model: { providerID: ProviderV2.ID.make("claude-code"), modelID: ProviderV2.ModelID.make("sonnet") },
+        variant: "low",
+        noReply: true,
+        parts: [{ type: "text", text: "low effort" }],
+      })
+      const session = yield* db.select().from(SessionTable).where(eq(SessionTable.id, chat.id)).get().pipe(Effect.orDie)
+      if (!session) throw new Error("missing session row")
+      const now = Date.now()
+      yield* db
+        .insert(SessionCommandTable)
+        .values([
+          {
+            id: "sec_variant_parent",
+            session_id: chat.id,
+            message_id: parent.info.id,
+            project_id: session.project_id,
+            directory: session.directory,
+            status: "running",
+            owner_id: "remote:variant-parent",
+            claim_generation: 1,
+            lease_expires_at: now + 60_000,
+            time_created: now,
+            time_updated: now,
+          },
+          {
+            id: "sec_variant_incompatible",
+            session_id: chat.id,
+            message_id: incompatible.info.id,
+            project_id: session.project_id,
+            directory: session.directory,
+            status: "queued",
+            time_created: now + 1,
+            time_updated: now + 1,
+          },
+          {
+            id: "sec_variant_compatible",
+            session_id: chat.id,
+            message_id: compatible.info.id,
+            project_id: session.project_id,
+            directory: session.directory,
+            status: "queued",
+            time_created: now + 2,
+            time_updated: now + 2,
+          },
+        ])
+        .run()
+        .pipe(Effect.orDie)
+
+      yield* prompt.loop({
+        sessionID: chat.id,
+        messageID: parent.info.id,
+        commandID: "sec_variant_parent",
+        claimGeneration: 1,
+        claimOwner: "remote:variant-parent",
+      })
+
+      expect(routeFenceReservations.at(-1)).toBeUndefined()
+      expect(
+        yield* db
+          .select({ id: SessionCommandTable.id, adoptedBy: SessionCommandTable.adopted_by })
+          .from(SessionCommandTable)
+          .where(eq(SessionCommandTable.id, "sec_variant_compatible"))
+          .get()
+          .pipe(Effect.orDie),
+      ).toEqual({ id: "sec_variant_compatible", adoptedBy: null })
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_CLAUDE_LIVE_QUEUE
+      else process.env.OPENCODE_CLAUDE_LIVE_QUEUE = previous
+    }
+  }),
+)
 
 claimDriverIt.instance("a fresh Claude turn receives its claimed execution generation", () =>
   Effect.gen(function* () {
@@ -3270,7 +4365,7 @@ const spawningDriver = Layer.succeed(
       Effect.gen(function* () {
         const child = yield* input.sidechain!.spawn({ title: "probe subagent", prompt: "child work" })
         sidechainSpawns.push(child)
-        return { info: { id: input.parentMessageID, sessionID: input.sessionID }, parts: [] } as never
+        return claudeDriverResult(input)
       }),
   }),
 )

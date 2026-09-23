@@ -4,7 +4,7 @@ import { Database } from "@opencode-ai/core/database/database"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { expect } from "bun:test"
 import { tool } from "ai"
-import { Cause, Effect, Exit, Fiber, Layer } from "effect"
+import { Cause, Deferred, Effect, Exit, Fiber, Layer, Schema } from "effect"
 import path from "path"
 import z from "zod"
 import type { Agent } from "../../src/agent/agent"
@@ -109,16 +109,26 @@ function defer<T>() {
   return { promise, resolve }
 }
 
-const waitFor = <A>(check: Effect.Effect<A | undefined>, message: string) =>
-  Effect.gen(function* () {
-    const stop = Date.now() + 500
-    while (Date.now() < stop) {
-      const value = yield* check
-      if (value !== undefined) return value
-      yield* Effect.sleep("10 millis")
-    }
-    return yield* Effect.fail(new Error(message))
+// The event definition is its own payload schema, so it doubles as the type
+// guard (same pattern as `isFilePart` in src/session/processor.ts).
+const isPartUpdated = Schema.is(SessionLegacy.Event.PartUpdated)
+
+// Settles once the processor persists the first part of `type` on the message.
+// Subscribe before the run starts so the signal cannot be missed. A wall-clock
+// poll here flaked under CI load (OpencodeX-9uc): the persisted part landed
+// after the budget, and the failure then hid behind the held SSE response for
+// the http server's 20 s graceful shutdown as "All fibers interrupted".
+const firstPart = Effect.fn("test.firstPart")(function* (messageID: MessageID, type: SessionLegacy.Part["type"]) {
+  const events = yield* EventV2Bridge.Service
+  const found = yield* Deferred.make<void>()
+  const off = yield* events.listen((evt) => {
+    if (!isPartUpdated(evt)) return Effect.void
+    if (evt.data.part.messageID !== messageID || evt.data.part.type !== type) return Effect.void
+    return Deferred.succeed(found, void 0)
   })
+  yield* Effect.addFinalizer(() => off)
+  return Deferred.await(found)
+})
 
 const user = Effect.fn("TestSession.user")(function* (sessionID: SessionID, text: string) {
   const session = yield* Session.Service
@@ -208,6 +218,38 @@ const boot = Effect.fn("test.boot")(function* () {
   return { processors, session, provider }
 })
 
+const processPrompt = Effect.fn("test.processPrompt")(function* (root: string, tools: LLM.StreamInput["tools"] = {}) {
+  const { processors, session, provider } = yield* boot()
+  const chat = yield* session.create({})
+  const parent = yield* user(chat.id, "idle stream")
+  const msg = yield* assistant(chat.id, parent.id, path.resolve(root))
+  const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+  const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+  const value = yield* handle.process({
+    user: {
+      id: parent.id,
+      sessionID: chat.id,
+      role: "user",
+      time: parent.time,
+      agent: parent.agent,
+      model: { providerID: ref.providerID, modelID: ref.modelID },
+    } satisfies SessionLegacy.User,
+    sessionID: chat.id,
+    model: mdl,
+    agent: agent(),
+    system: [],
+    messages: [{ role: "user", content: "idle stream" }],
+    tools,
+  })
+  return { handle, msg, value }
+})
+
+const chunk = (delta: Record<string, unknown>, finish?: string) => ({
+  id: "chatcmpl-test",
+  object: "chat.completion.chunk",
+  choices: [{ delta, ...(finish ? { finish_reason: finish } : {}) }],
+})
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -263,8 +305,10 @@ it.live("session.processor effect tests preserve text start time", () =>
   provideTmpdirServer(
     ({ dir, llm }) =>
       Effect.gen(function* () {
-        const database = yield* Database.Service
         const gate = defer<void>()
+        // Release the held response on every exit so a failing test cannot
+        // hold the SSE connection open through the server's graceful shutdown.
+        yield* Effect.addFinalizer(() => Effect.sync(() => gate.resolve()))
         const { processors, session, provider } = yield* boot()
 
         yield* llm.push(
@@ -301,6 +345,7 @@ it.live("session.processor effect tests preserve text start time", () =>
           sessionID: chat.id,
           model: mdl,
         })
+        const started = yield* firstPart(msg.id, "text")
 
         const run = yield* handle
           .process({
@@ -321,13 +366,7 @@ it.live("session.processor effect tests preserve text start time", () =>
           })
           .pipe(Effect.forkChild)
 
-        yield* waitFor(
-          MessageV2.parts(msg.id).pipe(
-            Effect.map((parts) => parts.find((part): part is SessionLegacy.TextPart => part.type === "text")),
-            Effect.provideService(Database.Service, database),
-          ),
-          "timed out waiting for text part",
-        )
+        yield* started
         yield* Effect.sleep("20 millis")
         gate.resolve()
 
@@ -525,6 +564,68 @@ it.live("session.processor effect tests do not retry unknown json errors", () =>
 
         expect(value).toBe("stop")
         expect(yield* llm.calls).toBe(1)
+        expect(handle.message.error?.name).toBe("APIError")
+      }),
+    { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor redacts credential echoes before events and persistence", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const secret = "test-key"
+        const { processors, session, provider } = yield* boot()
+        const events = yield* EventV2Bridge.Service
+        const surfaced: string[] = []
+
+        yield* llm.error(
+          401,
+          { error: { message: `denied ${secret}` }, echo: encodeURIComponent(secret), safe: "diagnostic" },
+          { "x-upstream-debug": secret, "x-request-id": "req-redaction" },
+        )
+
+        const chat = yield* session.create({})
+        const off = yield* events.listen((event) => {
+          if (event.type !== Session.Event.Error.type) return Effect.void
+          const data = event.data as typeof Session.Event.Error.data.Type
+          if (data.sessionID === chat.id && data.error) surfaced.push(JSON.stringify(data.error))
+          return Effect.void
+        })
+        const parent = yield* user(chat.id, "redact")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({ assistantMessage: msg, sessionID: chat.id, model: mdl })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "redact" }],
+          tools: {},
+        })
+        yield* off
+
+        const stored = yield* MessageV2.get({ sessionID: chat.id, messageID: msg.id })
+        const serialized = JSON.stringify({
+          event: surfaced,
+          handle: handle.message.error,
+          stored: stored.info.role === "assistant" ? stored.info.error : undefined,
+        })
+        expect(value).toBe("stop")
+        expect(serialized).not.toContain(secret)
+        expect(serialized).not.toContain(encodeURIComponent(secret))
+        expect(serialized).toContain("diagnostic")
+        expect(serialized).toContain("req-redaction")
         expect(handle.message.error?.name).toBe("APIError")
       }),
     { config: (url) => providerCfg(url) },
@@ -754,7 +855,6 @@ it.live("session.processor effect tests mark pending tools as aborted on cleanup
   provideTmpdirServer(
     ({ dir, llm }) =>
       Effect.gen(function* () {
-        const database = yield* Database.Service
         const { processors, session, provider } = yield* boot()
 
         yield* llm.toolHang("bash", { cmd: "pwd" })
@@ -768,6 +868,7 @@ it.live("session.processor effect tests mark pending tools as aborted on cleanup
           sessionID: chat.id,
           model: mdl,
         })
+        const started = yield* firstPart(msg.id, "tool")
 
         const run = yield* handle
           .process({
@@ -788,14 +889,7 @@ it.live("session.processor effect tests mark pending tools as aborted on cleanup
           })
           .pipe(Effect.forkChild)
 
-        yield* llm.wait(1)
-        yield* waitFor(
-          MessageV2.parts(msg.id).pipe(
-            Effect.map((parts) => parts.find((part): part is SessionLegacy.ToolPart => part.type === "tool")),
-            Effect.provideService(Database.Service, database),
-          ),
-          "timed out waiting for tool part",
-        )
+        yield* started
         yield* Fiber.interrupt(run)
 
         const exit = yield* Fiber.await(run)
@@ -946,5 +1040,497 @@ it.live("session.processor effect tests mark interruptions aborted without manua
         expect(state).toMatchObject({ type: "idle" })
       }),
     { config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("session.processor effect tests do not retry an idle stream after completed text", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        yield* llm.push(
+          raw({
+            head: [chunk({ role: "assistant" }), chunk({ content: "complete" }), chunk({}, "stop")],
+            hang: true,
+          }),
+        )
+
+        const { msg, value } = yield* processPrompt(dir)
+        const parts = yield* MessageV2.parts(msg.id)
+        const text = parts.find((part): part is SessionLegacy.TextPart => part.type === "text")
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(text?.text).toBe("complete")
+        expect(text?.time?.end).toBeDefined()
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 100 } }) },
+  ),
+)
+
+it.live("session.processor effect tests do not retry an idle stream after reasoning", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        yield* llm.push(
+          raw({
+            head: [chunk({ role: "assistant" }), chunk({ reasoning_content: "thought" }), chunk({}, "stop")],
+            hang: true,
+          }),
+        )
+
+        const { msg, value } = yield* processPrompt(dir)
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(parts.some((part) => part.type === "reasoning" && part.text === "thought")).toBe(true)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 100 } }) },
+  ),
+)
+
+it.live("session.processor effect tests do not retry an idle stream after a completed tool", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        let executions = 0
+        yield* llm.push(
+          raw({
+            head: [
+              chunk({ role: "assistant" }),
+              chunk({
+                tool_calls: [{ index: 0, id: "call_1", type: "function", function: { name: "write", arguments: "" } }],
+              }),
+              chunk({ tool_calls: [{ index: 0, function: { arguments: '{"value":"once"}' } }] }),
+              chunk({}, "tool_calls"),
+            ],
+            hang: true,
+          }),
+        )
+
+        const { msg, value } = yield* processPrompt(dir, {
+          write: tool({
+            inputSchema: z.object({ value: z.string() }),
+            execute: async ({ value }) => {
+              executions += 1
+              return { title: "Write", output: value, metadata: {} }
+            },
+          }),
+        })
+        const parts = yield* MessageV2.parts(msg.id)
+        const call = parts.find((part): part is SessionLegacy.ToolPart => part.type === "tool")
+
+        expect(value).toBe("stop")
+        expect(yield* llm.calls).toBe(1)
+        expect(executions).toBe(1)
+        expect(call?.state.status).toBe("completed")
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 100 } }) },
+  ),
+)
+
+it.live("session.processor effect tests retry an idle stream before output", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        yield* llm.hang
+        yield* llm.text("after retry")
+
+        const { handle, msg, value } = yield* processPrompt(dir)
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(yield* llm.calls).toBe(2)
+        expect(handle.message.error).toBeUndefined()
+        expect(parts.some((part) => part.type === "text" && part.text === "after retry")).toBe(true)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 100 } }) },
+  ),
+)
+
+it.live("session.processor effect tests fail the turn when the llm stream goes idle mid-tool-call", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        // emits the tool-call start, then holds the socket open forever
+        yield* llm.toolHang("bash", { cmd: "pwd" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "idle stream")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "idle stream" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        // the stall is observed after tool-input-start was already handled
+        expect(parts.some((part) => part.type === "tool")).toBe(true)
+        expect(value).toBe("stop")
+        const error = handle.message.error
+        expect(SessionLegacy.APIError.isInstance(error)).toBe(true)
+        if (SessionLegacy.APIError.isInstance(error)) {
+          expect(error.data.message).toContain("no events")
+          // classified retryable so the shared retry path owns the decision
+          expect(error.data.isRetryable).toBe(true)
+        }
+        // a stream that already produced a tool call is not replayed
+        expect(yield* llm.calls).toBe(1)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 1500 } }) },
+  ),
+)
+
+it.live("session.processor effect tests fail the turn when the llm stream goes idle with no tool in flight", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const idleTimeout = 300
+
+        // role chunk, then the socket is held open with nothing on it; the
+        // watchdog fails that attempt and, with nothing replayed, retries
+        yield* llm.hang
+        yield* llm.text("after")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "silent stream")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const started = Date.now()
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "silent stream" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        // the only way the first attempt can end is the watchdog, after the bound
+        expect(Date.now() - started).toBeGreaterThanOrEqual(idleTimeout)
+        expect(yield* llm.calls).toBe(2)
+        expect(value).toBe("continue")
+        expect(handle.message.error).toBeUndefined()
+        expect(parts.some((part) => part.type === "text" && part.text === "after")).toBe(true)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 300 } }) },
+  ),
+)
+
+it.live("session.processor effect tests keep the idle clock paused while a local tool executes", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const idleTimeout = 300
+
+        yield* llm.tool("slow", { query: "weather" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "slow tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "slow tool" }],
+          tools: {
+            slow: tool({
+              description: "Takes twice the idle timeout to answer",
+              inputSchema: z.object({ query: z.string() }),
+              execute: async (input) => {
+                // the provider is silent for all of this: the tool-call has
+                // been emitted and the tool-result cannot exist yet
+                await new Promise((resolve) => setTimeout(resolve, idleTimeout * 2))
+                return { title: "Slow lookup", output: `result:${input.query}`, metadata: {} }
+              },
+            }),
+          },
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+        const call = parts.find((part): part is SessionLegacy.ToolPart => part.type === "tool")
+
+        expect(handle.message.error).toBeUndefined()
+        expect(value).toBe("continue")
+        expect(yield* llm.calls).toBe(1)
+        expect(call?.state.status).toBe("completed")
+        if (call?.state.status !== "completed") return
+        expect(call.state.output).toBe("result:weather")
+        expect(call.state.time.end - call.state.time.start).toBeGreaterThanOrEqual(idleTimeout * 2 - 50)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 300 } }) },
+  ),
+)
+
+it.live("session.processor effect tests fail the turn naming the tool when a local tool never settles", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const idleTimeout = 300
+        const inflightTimeout = 60
+
+        yield* llm.tool("stuck", { query: "forever" })
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "stuck tool")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const started = Date.now()
+        const value = yield* handle
+          .process({
+            user: {
+              id: parent.id,
+              sessionID: chat.id,
+              role: "user",
+              time: parent.time,
+              agent: parent.agent,
+              model: { providerID: ref.providerID, modelID: ref.modelID },
+            } satisfies SessionLegacy.User,
+            sessionID: chat.id,
+            model: mdl,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "stuck tool" }],
+            tools: {
+              stuck: tool({
+                description: "Never answers",
+                inputSchema: z.object({ query: z.string() }),
+                // no tool-result can ever arrive: only the in-flight ceiling
+                // can end this attempt
+                execute: () => new Promise(() => {}),
+              }),
+            },
+          })
+          .pipe(
+            // a hang is the defect under test; bound it so the test fails
+            // instead of stalling the suite
+            Effect.timeoutOrElse({
+              duration: "2 seconds",
+              orElse: () => Effect.succeed("hung" as const),
+            }),
+          )
+
+        const parts = yield* MessageV2.parts(msg.id)
+        const call = parts.find((part): part is SessionLegacy.ToolPart => part.type === "tool")
+
+        expect(value).toBe("stop")
+        expect(Date.now() - started).toBeGreaterThanOrEqual(inflightTimeout)
+        // the ceiling ended it (plus cleanup's 250ms grace for the unsettled
+        // call), not the idle bound and not the guard above
+        expect(Date.now() - started).toBeLessThan(idleTimeout + 250)
+        expect(yield* llm.calls).toBe(1)
+        const error = handle.message.error
+        expect(SessionLegacy.APIError.isInstance(error)).toBe(true)
+        if (SessionLegacy.APIError.isInstance(error)) {
+          // the stated reason names what hung, not "the provider went quiet"
+          expect(error.data.message).toBe(`Tool stuck (call_1) produced no result for ${inflightTimeout}ms`)
+          expect(error.data.metadata?.code).toBe("ProviderToolInflightTimeoutError")
+        }
+        expect(call?.state.status).toBe("error")
+      }),
+    {
+      config: (url) => ({
+        ...providerCfg(url),
+        experimental: { stream_idle_timeout: 300, tool_inflight_timeout: 60 },
+      }),
+    },
+  ),
+)
+
+it.live("session.processor effect tests resume the idle clock after a tool settles under the in-flight ceiling", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const idleTimeout = 300
+        const inflightTimeout = 600
+
+        // turn 1: a tool that outlives the idle bound but settles under the ceiling
+        yield* llm.tool("slow", { query: "weather" })
+        // turn 2: pure provider silence with no tool in flight, then the retry
+        yield* llm.hang
+        yield* llm.text("after")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "slow then silent")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+        const input = {
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "slow then silent" }],
+          tools: {
+            slow: tool({
+              description: "Outlives the idle bound, settles under the in-flight ceiling",
+              inputSchema: z.object({ query: z.string() }),
+              execute: async (input) => {
+                await new Promise((resolve) => setTimeout(resolve, idleTimeout + 150))
+                return { title: "Slow lookup", output: `result:${input.query}`, metadata: {} }
+              },
+            }),
+          },
+        } satisfies LLM.StreamInput
+
+        const first = yield* handle.process(input)
+        const parts = yield* MessageV2.parts(msg.id)
+        const call = parts.find((part): part is SessionLegacy.ToolPart => part.type === "tool")
+
+        expect(first).toBe("continue")
+        expect(handle.message.error).toBeUndefined()
+        expect(yield* llm.calls).toBe(1)
+        expect(call?.state.status).toBe("completed")
+        if (call?.state.status !== "completed") return
+        expect(call.state.output).toBe("result:weather")
+        expect(call.state.time.end - call.state.time.start).toBeGreaterThanOrEqual(idleTimeout + 100)
+        expect(call.state.time.end - call.state.time.start).toBeLessThan(inflightTimeout)
+
+        // the settled tool no longer holds the clock: the 300ms bound trips
+        // on the silent attempt and, with nothing replayed, it retries
+        // (the retry backoff dominates the elapsed time; the guard only
+        // turns a genuine hang into a failure)
+        const started = Date.now()
+        const second = yield* handle.process(input).pipe(
+          Effect.timeoutOrElse({
+            duration: "20 seconds",
+            orElse: () => Effect.succeed("hung" as const),
+          }),
+        )
+
+        expect(second).toBe("continue")
+        expect(Date.now() - started).toBeGreaterThanOrEqual(idleTimeout)
+        expect(yield* llm.calls).toBe(3)
+        expect(handle.message.error).toBeUndefined()
+        const after = yield* MessageV2.parts(msg.id)
+        expect(after.some((part) => part.type === "text" && part.text === "after")).toBe(true)
+      }),
+    {
+      config: (url) => ({
+        ...providerCfg(url),
+        experimental: { stream_idle_timeout: 300, tool_inflight_timeout: 600 },
+      }),
+    },
+  ),
+)
+
+it.live("session.processor effect tests leave a stream that keeps emitting untouched", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        yield* llm.text("within the window")
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "live stream")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies SessionLegacy.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "live stream" }],
+          tools: {},
+        })
+
+        const parts = yield* MessageV2.parts(msg.id)
+
+        expect(value).toBe("continue")
+        expect(handle.message.error).toBeUndefined()
+        expect(parts.some((part) => part.type === "text" && part.text === "within the window")).toBe(true)
+      }),
+    { config: (url) => ({ ...providerCfg(url), experimental: { stream_idle_timeout: 5000 } }) },
   ),
 )

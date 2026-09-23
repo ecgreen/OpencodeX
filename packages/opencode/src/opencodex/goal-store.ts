@@ -1,10 +1,6 @@
 import { Database } from "@opencode-ai/core/database/database"
 import { EventV2 } from "@opencode-ai/core/event"
-import {
-  OpencodeXGoalEdgeTable,
-  OpencodeXGoalNodeTable,
-  OpencodeXGoalTable,
-} from "@opencode-ai/core/opencodex/sql"
+import { OpencodeXGoalEdgeTable, OpencodeXGoalNodeTable, OpencodeXGoalTable } from "@opencode-ai/core/opencodex/sql"
 import { Identifier } from "@opencode-ai/core/util/identifier"
 import { EventV2Bridge } from "@/event-v2-bridge"
 import { SessionID } from "@/session/schema"
@@ -44,6 +40,7 @@ export type NodePatch = {
   loop?: { exitCheckNodeID: string; maxIterations: number; iteration: number; lastReport?: string }
   startedAt?: number | null
   completedAt?: number | null
+  metadata?: Record<string, unknown> | null
 }
 
 export type GoalPatch = {
@@ -251,12 +248,7 @@ export function createGoalStore(db: Database.Interface["db"], events: EventV2.In
                   : {}),
                 time_updated: Date.now(),
               })
-              .where(
-                and(
-                  eq(OpencodeXGoalNodeTable.goal_id, input.goalID),
-                  eq(OpencodeXGoalNodeTable.id, patch.id),
-                ),
-              )
+              .where(and(eq(OpencodeXGoalNodeTable.goal_id, input.goalID), eq(OpencodeXGoalNodeTable.id, patch.id)))
               .run(),
           { concurrency: 1, discard: true },
         )
@@ -308,6 +300,34 @@ export function createGoalStore(db: Database.Interface["db"], events: EventV2.In
     )
   })
 
+  /** Atomically fences metadata-owned delivery claims against stale sweeps. */
+  const compareAndSetNodeMetadata = Effect.fn("OpencodeXGoal.compareAndSetNodeMetadata")(function* (input: {
+    goalID: string
+    nodeID: string
+    expected: Record<string, unknown>
+    next: Record<string, unknown>
+  }) {
+    let changed = false
+    yield* mutate(input.goalID, (transaction) =>
+      Effect.gen(function* () {
+        const updated = yield* transaction
+          .update(OpencodeXGoalNodeTable)
+          .set({ metadata_json: encode(input.next), time_updated: Date.now() })
+          .where(
+            and(
+              eq(OpencodeXGoalNodeTable.goal_id, input.goalID),
+              eq(OpencodeXGoalNodeTable.id, input.nodeID),
+              eq(OpencodeXGoalNodeTable.metadata_json, JSON.stringify(input.expected)),
+            ),
+          )
+          .returning({ id: OpencodeXGoalNodeTable.id })
+          .get()
+        changed = Boolean(updated)
+      }),
+    )
+    return changed
+  })
+
   const remove = Effect.fn("OpencodeXGoal.remove")(function* (goalID: string) {
     yield* get(goalID)
     const committed = yield* events.barrier(
@@ -326,15 +346,13 @@ export function createGoalStore(db: Database.Interface["db"], events: EventV2.In
     return true
   })
 
-  return { list, get, create, replacePlan, applyPlanUpdate, patchNodes, patchGoal, remove }
+  return { list, get, create, replacePlan, applyPlanUpdate, patchNodes, patchGoal, compareAndSetNodeMetadata, remove }
 }
 
 export type GoalStore = ReturnType<typeof createGoalStore>
 
 /** One store shared by the service, the dispatcher, and the node executor. */
-export class GoalStoreService extends Context.Service<GoalStoreService, GoalStore>()(
-  "@opencode/OpencodeXGoalStore",
-) {}
+export class GoalStoreService extends Context.Service<GoalStoreService, GoalStore>()("@opencode/OpencodeXGoalStore") {}
 
 export const goalStoreLayer = Layer.effect(
   GoalStoreService,
@@ -368,7 +386,7 @@ function insertNodes(
           brief: node.brief,
           status: "planned",
           executor_json: encode(node.executor),
-          parent_node_id: node.parentNodeID ?? null,
+          parent_node_id: node.parentNodeID?.trim() || null,
           loop_json: node.loop
             ? encode({
                 exitCheckNodeID: node.loop.exitCheckNodeID,
@@ -388,11 +406,7 @@ function insertNodes(
   ).pipe(Effect.orDie)
 }
 
-function insertEdges(
-  transaction: Transaction,
-  goalID: string,
-  edges: readonly EdgeInput[],
-): Effect.Effect<void> {
+function insertEdges(transaction: Transaction, goalID: string, edges: readonly EdgeInput[]): Effect.Effect<void> {
   if (edges.length === 0) return Effect.void
   const now = Date.now()
   return Effect.forEach(
@@ -433,6 +447,7 @@ function nodeValues(patch: NodePatch) {
     ...(patch.loop !== undefined ? { loop_json: encode(patch.loop) } : {}),
     ...(patch.startedAt !== undefined ? { started_at: patch.startedAt } : {}),
     ...(patch.completedAt !== undefined ? { completed_at: patch.completedAt } : {}),
+    ...(patch.metadata !== undefined ? { metadata_json: encode(patch.metadata) } : {}),
   }
 }
 

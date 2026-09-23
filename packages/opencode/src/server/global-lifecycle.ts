@@ -1,10 +1,8 @@
 import { GlobalBus } from "@/bus/global"
 import { InstanceStore } from "@/project/instance-store"
-import * as Log from "@opencode-ai/core/util/log"
-import { Effect } from "effect"
+import { closeAllPersistentChannels } from "@/opencodex/claude-transport"
+import { Cause, Effect } from "effect"
 import { Event } from "./event"
-
-const log = Log.create({ service: "server" })
 
 export const emitGlobalDisposed = Effect.sync(() =>
   GlobalBus.emit("event", {
@@ -20,14 +18,21 @@ export const disposeAllInstancesAndEmitGlobalDisposed = Effect.fn("Server.dispos
   function* (options?: { swallowErrors?: boolean }) {
     const store = yield* InstanceStore.Service
     yield* Effect.gen(function* () {
+      // Each live Claude channel holds a CLI child process that outlives the
+      // instance that started it, so disposal has to reclaim them too.
+      yield* Effect.promise(() => closeAllPersistentChannels()).pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("claude channel disposal failed").pipe(Effect.annotateLogs({ cause: Cause.pretty(cause) })),
+        ),
+      )
       yield* options?.swallowErrors
-        ? store.disposeAll().pipe(
-            Effect.catchCause((cause) =>
-              Effect.sync(() => {
-                log.warn("global disposal failed", { cause })
-              }),
-            ),
-          )
+        ? store
+            .disposeAll()
+            .pipe(
+              Effect.catchCause((cause) =>
+                Effect.logWarning("global disposal failed").pipe(Effect.annotateLogs({ cause: Cause.pretty(cause) })),
+              ),
+            )
         : store.disposeAll()
       yield* emitGlobalDisposed
     }).pipe(Effect.uninterruptible)

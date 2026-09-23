@@ -3,7 +3,6 @@ import { SessionLegacy } from "@opencode-ai/core/session/legacy"
 import { PermissionID } from "@/permission/schema"
 
 import { Session } from "@/session/session"
-import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
 import { SessionStatus } from "@/session/status"
@@ -20,10 +19,11 @@ import {
   WorkspaceRoutingQuery,
   WorkspaceRoutingQueryFields,
 } from "../middleware/workspace-routing"
-import { ApiNotFoundError, PermissionNotFoundError, SessionBusyError } from "../errors"
+import { ApiNotFoundError, ApiValidationError, PermissionNotFoundError, SessionBusyError } from "../errors"
 import { described } from "./metadata"
 import { QueryBoolean } from "./query"
 import { ProviderV2 } from "@opencode-ai/core/provider"
+import { DelegationRetry } from "@/session/delegation-retry"
 
 const root = "/session"
 export const ListQuery = Schema.Struct({
@@ -35,6 +35,21 @@ export const ListQuery = Schema.Struct({
   search: Schema.optional(Schema.String),
   limit: Schema.optional(Schema.NumberFromString),
 })
+export const ChildrenQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  state: Schema.optional(Schema.Literals(["all", "live"])),
+})
+export const TreeQuery = Schema.Struct({
+  ...WorkspaceRoutingQueryFields,
+  scope: Schema.optional(Schema.Literals(["project"])),
+  path: Schema.optional(Schema.String),
+  start: Schema.optional(Schema.NumberFromString),
+  search: Schema.optional(Schema.String),
+  limit: Schema.optional(Schema.NumberFromString),
+  live: Schema.optional(QueryBoolean),
+})
+export const SessionWithStatus = Schema.Struct({ ...Session.Info.fields, status: SessionStatus.Info })
+export const SessionTree = Schema.Struct({ ...SessionWithStatus.fields, children: Schema.Array(SessionWithStatus) })
 export const DiffQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
   ...Struct.omit(SessionSummary.DiffInput.fields, ["sessionID"]),
@@ -43,6 +58,15 @@ export const MessagesQuery = Schema.Struct({
   ...WorkspaceRoutingQueryFields,
   limit: Schema.optional(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
   renderBudget: Schema.optional(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0))),
+  /**
+   * Caps each tool part's inline output at this many characters.
+   * `renderBudget` bounds how many messages fit a page, but a single tool
+   * part still ships its whole output - multi-MB for a big file read - and
+   * that is what makes a mobile transcript fetch read as "slow". Truncated
+   * parts carry `state.metadata.outputTruncated`; the full part comes from
+   * re-fetching the message without the cap.
+   */
+  partBudget: Schema.optional(Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThan(0))),
   before: Schema.optional(Schema.String),
 })
 export const StatusMap = Schema.Record(Schema.String, SessionStatus.Info)
@@ -80,6 +104,7 @@ export const PermissionResponsePayload = Schema.Struct({
 export const SessionPaths = {
   list: root,
   status: `${root}/status`,
+  tree: `${root}/tree`,
   get: `${root}/:sessionID`,
   children: `${root}/:sessionID/children`,
   todo: `${root}/:sessionID/todo`,
@@ -91,6 +116,7 @@ export const SessionPaths = {
   update: `${root}/:sessionID`,
   fork: `${root}/:sessionID/fork`,
   abort: `${root}/:sessionID/abort`,
+  cancelQueued: `${root}/:sessionID/message/:messageID/cancel`,
   init: `${root}/:sessionID/init`,
   summarize: `${root}/:sessionID/summarize`,
   prompt: `${root}/:sessionID/message`,
@@ -103,6 +129,7 @@ export const SessionPaths = {
   deleteMessage: `${root}/:sessionID/message/:messageID`,
   deletePart: `${root}/:sessionID/message/:messageID/part/:partID`,
   updatePart: `${root}/:sessionID/message/:messageID/part/:partID`,
+  retryChild: `${root}/:sessionID/child/:childSessionID/retry`,
 } as const
 
 export const SessionApi = HttpApi.make("session")
@@ -130,6 +157,17 @@ export const SessionApi = HttpApi.make("session")
             description: "Retrieve the current status of all sessions, including active, idle, and completed states.",
           }),
         ),
+        HttpApiEndpoint.get("tree", SessionPaths.tree, {
+          query: TreeQuery,
+          success: described(Schema.Array(SessionTree), "List session tree"),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.tree",
+            summary: "Get session tree",
+            description: "Retrieve root sessions with direct children and derived status.",
+          }),
+        ),
         HttpApiEndpoint.get("get", SessionPaths.get, {
           params: { sessionID: SessionID },
           query: WorkspaceRoutingQuery,
@@ -144,14 +182,34 @@ export const SessionApi = HttpApi.make("session")
         ),
         HttpApiEndpoint.get("children", SessionPaths.children, {
           params: { sessionID: SessionID },
-          query: WorkspaceRoutingQuery,
-          success: described(Schema.Array(Session.Info), "List of children"),
+          query: ChildrenQuery,
+          success: described(Schema.Array(SessionWithStatus), "List of children"),
           error: [HttpApiError.BadRequest, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.children",
             summary: "Get session children",
-            description: "Retrieve all child sessions that were forked from the specified parent session.",
+            description: "Retrieve direct child sessions with derived status; state=live returns active children only.",
+          }),
+        ),
+        HttpApiEndpoint.post("retryChild", SessionPaths.retryChild, {
+          params: { sessionID: SessionID, childSessionID: SessionID },
+          query: WorkspaceRoutingQuery,
+          success: described(
+            Schema.Struct({
+              childSessionID: SessionID,
+              attempt: Schema.Number,
+              providerID: ProviderV2.ID,
+              modelID: ProviderV2.ModelID,
+              status: Schema.Literal("busy"),
+            }),
+            "Started blocked child retry",
+          ),
+          error: HttpApiError.BadRequest,
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.child.retry",
+            summary: "Retry a blocked child using its swarm role routes",
           }),
         ),
         HttpApiEndpoint.get("todo", SessionPaths.todo, {
@@ -205,7 +263,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: [HttpApiSchema.NoContent, Session.CreateInput],
           success: described(Session.Info, "Successfully created session"),
-          error: HttpApiError.BadRequest,
+          error: [HttpApiError.BadRequest, ApiValidationError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.create",
@@ -230,7 +288,7 @@ export const SessionApi = HttpApi.make("session")
           query: WorkspaceRoutingQuery,
           payload: UpdatePayload,
           success: described(Session.Info, "Successfully updated session"),
-          error: [HttpApiError.BadRequest, ApiNotFoundError],
+          error: [HttpApiError.BadRequest, ApiValidationError, ApiNotFoundError],
         }).annotateMerge(
           OpenApi.annotations({
             identifier: "session.update",
@@ -261,6 +319,22 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.abort",
             summary: "Abort session",
             description: "Abort an active session and stop any ongoing AI processing or command execution.",
+          }),
+        ),
+        HttpApiEndpoint.post("cancelQueued", SessionPaths.cancelQueued, {
+          params: { sessionID: SessionID, messageID: MessageID },
+          query: WorkspaceRoutingQuery,
+          success: described(
+            Schema.Struct({ outcome: Schema.Literals(["cancelled", "running", "settled", "missing"]) }),
+            "Queued message cancellation outcome",
+          ),
+          error: [HttpApiError.BadRequest, ApiNotFoundError],
+        }).annotateMerge(
+          OpenApi.annotations({
+            identifier: "session.cancelQueued",
+            summary: "Cancel a queued message",
+            description:
+              "Withdraw a message that is still waiting in this session's queue. Returns `running` when its turn already started (use abort instead) and `settled` when it already ran.",
           }),
         ),
         HttpApiEndpoint.post("init", SessionPaths.init, {

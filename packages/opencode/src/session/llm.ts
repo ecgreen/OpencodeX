@@ -4,7 +4,7 @@ import { serviceUse } from "@opencode-ai/core/effect/service-use"
 import * as Log from "@opencode-ai/core/util/log"
 import { Context, Effect, Layer } from "effect"
 import * as Stream from "effect/Stream"
-import { streamText, wrapLanguageModel, type ModelMessage, type Tool } from "ai"
+import { APICallError, streamText, wrapLanguageModel, type ModelMessage, type Tool } from "ai"
 import type { LLMEvent } from "@opencode-ai/llm"
 import { LLMClient, RequestExecutor, WebSocketExecutor } from "@opencode-ai/llm/route"
 import type { LLMClientService } from "@opencode-ai/llm/route"
@@ -12,7 +12,6 @@ import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
 import { ProviderTransform } from "@/provider/transform"
 import { Config } from "@/config/config"
 import type { Agent } from "@/agent/agent"
-import type { MessageV2 } from "./message-v2"
 import { Plugin } from "@/plugin"
 import { Permission } from "@/permission"
 import { PermissionID } from "@/permission/schema"
@@ -28,9 +27,62 @@ import * as OtelTracer from "@effect/opentelemetry/Tracer"
 import { LLMAISDK } from "./llm/ai-sdk"
 import { LLMNativeRuntime } from "./llm/native-runtime"
 import { LLMRequestPrep } from "./llm/request"
+import { ProviderError } from "@/provider/error"
 
 const log = Log.create({ service: "llm" })
 export const OUTPUT_TOKEN_MAX = ProviderTransform.OUTPUT_TOKEN_MAX
+
+export function sanitizeStreamError(input: { error: unknown }) {
+  try {
+    if (!APICallError.isInstance(input.error)) return { name: "UnknownStreamError" as const }
+
+    const output: {
+      name: "AI_APICallError"
+      statusCode?: number
+      isRetryable: boolean
+      url?: string
+    } = {
+      name: "AI_APICallError",
+      isRetryable: input.error.isRetryable,
+    }
+    const statusCode = input.error.statusCode
+    if (typeof statusCode === "number" && Number.isInteger(statusCode) && statusCode >= 100 && statusCode <= 599) {
+      output.statusCode = statusCode
+    }
+    if (typeof input.error.url === "string") {
+      const url = new URL(input.error.url)
+      if ((url.protocol === "http:" || url.protocol === "https:") && url.origin.length <= 256) output.url = url.origin
+    }
+    return output
+  } catch {
+    return { name: "UnknownStreamError" as const }
+  }
+}
+
+export function sanitizeEvent(event: LLMEvent, redactor: ProviderError.Redactor): LLMEvent {
+  if (event.type === "provider-error") {
+    return {
+      type: "provider-error",
+      message: redactor.error(event.message).message,
+      retryable: event.retryable,
+    }
+  }
+  if (event.type === "tool-error") {
+    const error = redactor.error(event.error ?? event.message)
+    return {
+      type: "tool-error",
+      id: event.id,
+      name: event.name,
+      message: error.message,
+      error,
+    }
+  }
+  return event
+}
+
+export function sanitizeErrorMessage(error: unknown, redactor: ProviderError.Redactor) {
+  return redactor.error(error).message
+}
 
 export type StreamInput = {
   user: SessionLegacy.User
@@ -115,6 +167,14 @@ const live: Layer.Layer<
         flags,
         isWorkflow,
       })
+      const redactor = ProviderError.redactor({
+        auth: info,
+        providerKey: item.key,
+        providerOptions: item.options,
+        requestOptions: prepared.params.options,
+        headers: prepared.sensitiveHeaders,
+        urls: [item.options.baseURL, input.model.api.url].filter((value): value is string => typeof value === "string"),
+      })
 
       // Wire up toolExecutor for DWS workflow models so that tool calls
       // from the workflow service are executed via opencode's tool system
@@ -133,7 +193,7 @@ const live: Layer.Layer<
             return { result: "", error: `Unknown tool: ${toolName}` }
           }
           try {
-            const result = await t.execute!(JSON.parse(argsJson), {
+            const result = await t.execute(JSON.parse(argsJson), {
               toolCallId: _requestID,
               messages: input.messages,
               abortSignal: input.abort,
@@ -257,7 +317,11 @@ const live: Layer.Layer<
           )
           return {
             type: "native" as const,
-            stream: native.stream,
+            stream: native.stream.pipe(
+              Stream.map((event) => sanitizeEvent(event, redactor)),
+              Stream.mapError(redactor.error),
+            ),
+            redactor,
           }
         }
         yield* Effect.logInfo("llm runtime selected").pipe(
@@ -282,73 +346,78 @@ const live: Layer.Layer<
       // LLMAISDK.toLLMEvents below normalizes fullStream parts for the processor.
       return {
         type: "ai-sdk" as const,
-        result: streamText({
-          onError(error) {
-            l.error("stream error", {
-              error,
-            })
-          },
-          async experimental_repairToolCall(failed) {
-            const lower = failed.toolCall.toolName.toLowerCase()
-            if (lower !== failed.toolCall.toolName && prepared.tools[lower]) {
-              l.info("repairing tool call", {
-                tool: failed.toolCall.toolName,
-                repaired: lower,
-              })
-              return {
-                ...failed.toolCall,
-                toolName: lower,
-              }
-            }
-            return {
-              ...failed.toolCall,
-              input: JSON.stringify({
-                tool: failed.toolCall.toolName,
-                error: failed.error.message,
-              }),
-              toolName: "invalid",
-            }
-          },
-          temperature: prepared.params.temperature,
-          topP: prepared.params.topP,
-          topK: prepared.params.topK,
-          providerOptions: ProviderTransform.providerOptions(input.model, prepared.params.options),
-          activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid"),
-          tools: prepared.tools,
-          toolChoice: input.toolChoice,
-          maxOutputTokens: prepared.params.maxOutputTokens,
-          abortSignal: input.abort,
-          headers: prepared.headers,
-          maxRetries: input.retries ?? 0,
-          messages: prepared.messages,
-          model: wrapLanguageModel({
-            model: language,
-            middleware: [
-              {
-                specificationVersion: "v3" as const,
-                async transformParams(args) {
-                  if (args.type === "stream") {
-                    // @ts-expect-error
-                    args.params.prompt = ProviderTransform.message(
-                      args.params.prompt,
-                      input.model,
-                      prepared.messageTransformOptions,
-                    )
+        redactor,
+        result: yield* Effect.try({
+          try: () =>
+            streamText({
+              onError(error) {
+                l.error("stream error", {
+                  error: sanitizeStreamError({ error: redactor.error(error) }),
+                })
+              },
+              async experimental_repairToolCall(failed) {
+                const lower = failed.toolCall.toolName.toLowerCase()
+                if (lower !== failed.toolCall.toolName && prepared.tools[lower]) {
+                  l.info("repairing tool call", {
+                    tool: failed.toolCall.toolName,
+                    repaired: lower,
+                  })
+                  return {
+                    ...failed.toolCall,
+                    toolName: lower,
                   }
-                  return args.params
+                }
+                return {
+                  ...failed.toolCall,
+                  input: JSON.stringify({
+                    tool: failed.toolCall.toolName,
+                    error: sanitizeErrorMessage(failed.error, redactor),
+                  }),
+                  toolName: "invalid",
+                }
+              },
+              temperature: prepared.params.temperature,
+              topP: prepared.params.topP,
+              topK: prepared.params.topK,
+              providerOptions: ProviderTransform.providerOptions(input.model, prepared.params.options),
+              activeTools: Object.keys(prepared.tools).filter((x) => x !== "invalid"),
+              tools: prepared.tools,
+              toolChoice: input.toolChoice,
+              maxOutputTokens: prepared.params.maxOutputTokens,
+              abortSignal: input.abort,
+              headers: prepared.headers,
+              maxRetries: input.retries ?? 0,
+              messages: prepared.messages,
+              model: wrapLanguageModel({
+                model: language,
+                middleware: [
+                  {
+                    specificationVersion: "v3" as const,
+                    async transformParams(args) {
+                      if (args.type === "stream") {
+                        // @ts-expect-error
+                        args.params.prompt = ProviderTransform.message(
+                          args.params.prompt,
+                          input.model,
+                          prepared.messageTransformOptions,
+                        )
+                      }
+                      return args.params
+                    },
+                  },
+                ],
+              }),
+              experimental_telemetry: {
+                isEnabled: cfg.experimental?.openTelemetry,
+                functionId: "session.llm",
+                tracer: telemetryTracer,
+                metadata: {
+                  userId: cfg.username ?? "unknown",
+                  sessionId: input.sessionID,
                 },
               },
-            ],
-          }),
-          experimental_telemetry: {
-            isEnabled: cfg.experimental?.openTelemetry,
-            functionId: "session.llm",
-            tracer: telemetryTracer,
-            metadata: {
-              userId: cfg.username ?? "unknown",
-              sessionId: input.sessionID,
-            },
-          },
+            }),
+          catch: redactor.error,
         }),
       }
     })
@@ -369,10 +438,8 @@ const live: Layer.Layer<
             // Adapter seam: both runtimes expose the same LLMEvent stream. Native
             // already returns one; AI SDK streams are converted here.
             const state = LLMAISDK.adapterState()
-            return Stream.fromAsyncIterable(result.result.fullStream, (e) =>
-              e instanceof Error ? e : new Error(String(e)),
-            ).pipe(
-              Stream.mapEffect((event) => LLMAISDK.toLLMEvents(state, event)),
+            return Stream.fromAsyncIterable(result.result.fullStream, result.redactor.error).pipe(
+              Stream.mapEffect((event) => LLMAISDK.toLLMEvents(state, event, result.redactor)),
               Stream.flatMap((events) => Stream.fromIterable(events)),
             )
           }),

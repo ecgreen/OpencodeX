@@ -1,4 +1,4 @@
-import type { Duration, Effect } from "effect"
+import type { Duration, Effect, Layer } from "effect"
 import { SessionLegacy } from "@opencode-ai/core/session/legacy"
 import type { Config } from "../../../src/config/config"
 import type { Project } from "../../../src/project/project"
@@ -47,10 +47,13 @@ export type CallResult = {
 
 export type BackendApp = {
   request(input: string | URL | Request, init?: RequestInit): Response | Promise<Response>
+  dispose(): Promise<void>
 }
 
 /** Effect-native helpers available while setting up and asserting a scenario. */
 export type ScenarioContext = {
+  memoMap: ReturnType<typeof Layer.makeMemoMapUnsafe>
+  apps: Record<string, BackendApp>
   directory: string | undefined
   headers: (extra?: Record<string, string>) => Record<string, string>
   file: (name: string, content: string) => Effect.Effect<void>
@@ -65,6 +68,13 @@ export type ScenarioContext = {
   llmText: (value: string) => Effect.Effect<void>
   llmWait: (count: number) => Effect.Effect<void>
   tuiRequest: (request: { path: string; body: unknown }) => Effect.Effect<void>
+  retryChild: (input?: {
+    blocked?: boolean
+    partialOutput?: boolean
+    background?: boolean
+    /** Settle the delegation as completed, with this delivery outcome recorded. */
+    settled?: "pending" | "delivered"
+  }) => Effect.Effect<{ parent: SessionInfo; child: SessionInfo }>
 }
 
 /** Scenario context after `.seeded(...)`; `state` preserves the seed return type in the DSL. */
@@ -88,6 +98,7 @@ export type ActiveScenario = {
   mutates: boolean
   reset: boolean
   auth: AuthPolicy
+  authParity?: boolean
 }
 
 export type BuilderState<S> = {
@@ -102,6 +113,7 @@ export type BuilderState<S> = {
   mutates: boolean
   reset: boolean
   auth: AuthPolicy
+  authParity: boolean
 }
 
 export type TodoScenario = {

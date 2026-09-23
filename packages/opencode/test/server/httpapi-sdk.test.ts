@@ -13,13 +13,12 @@ import { InstanceBootstrap } from "../../src/project/bootstrap-service"
 import { InstanceStore } from "../../src/project/instance-store"
 import { MessageID, PartID, SessionID } from "../../src/session/schema"
 import { MessageV2 } from "../../src/session/message-v2"
-import { SessionStatus } from "../../src/session/status"
 import { sessionStatusSnapshot } from "../../src/server/routes/instance/httpapi/handlers/opencodex"
 
 import type { Config } from "@/config/config"
 import { Session as SessionNs } from "@/session/session"
 import { errorMessage } from "../../src/util/error"
-import { TestLLMServer, httpError } from "../lib/llm-server"
+import { TestLLMServer } from "../lib/llm-server"
 import path from "path"
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, TestInstance, tmpdirScoped } from "../fixture/fixture"
@@ -27,6 +26,9 @@ import { awaitWithTimeout, testEffect } from "../lib/effect"
 import { testProviderConfig } from "../lib/test-provider"
 import { ProviderV2 } from "@opencode-ai/core/provider"
 import { Database } from "@opencode-ai/core/database/database"
+import { OpencodeXJobTable, OpencodeXSwarmTable } from "@opencode-ai/core/opencodex/sql"
+import { SessionCommandTable, SessionExecutionTable, SessionInteractionTable } from "@opencode-ai/core/session/sql"
+import { eq } from "drizzle-orm"
 import { httpApiLayer } from "./httpapi-layer"
 
 const noopBootstrap = Layer.succeed(InstanceBootstrap.Service, InstanceBootstrap.Service.of({ run: Effect.void }))
@@ -54,6 +56,7 @@ type LlmProjectFixture = ProjectFixture & { llm: TestLLMServer["Service"] }
 type TestServices =
   | AppFileSystem.Service
   | ChildProcessSpawner.ChildProcessSpawner
+  | Database.Service
   | InstanceStore.Service
   | HttpServer.HttpServer
 type TestScope = Scope.Scope | TestServices
@@ -326,7 +329,9 @@ describe("HttpApi SDK", () => {
     expect(sessionStatusSnapshot(new Map([[sessionID, { type: "busy" }]]))).toEqual({
       [sessionID]: { type: "busy" },
     })
-    expect(sessionStatusSnapshot(new Map([[sessionID, { type: "retry", attempt: 1, message: "retrying", next: 1 }]]))).toEqual({
+    expect(
+      sessionStatusSnapshot(new Map([[sessionID, { type: "retry", attempt: 1, message: "retrying", next: 1 }]])),
+    ).toEqual({
       [sessionID]: { type: "retry", attempt: 1, message: "retrying", next: 1 },
     })
   })
@@ -346,6 +351,153 @@ describe("HttpApi SDK", () => {
       expect(log.response.status).toBe(200)
       expect(log.data).toBe(true)
       yield* expectStatus(() => sdk.auth.set({ providerID: "test" }), 400)
+    }),
+  )
+
+  httpapi(
+    "reports authoritative restart blockers until all work stops executing",
+    Effect.gen(function* () {
+      const { db } = yield* Database.Service
+      const sdk = yield* client("raw")
+      const now = Date.now()
+      const sessionID = SessionID.make("ses_restart_readiness")
+
+      yield* Effect.all(
+        [
+          db.insert(SessionExecutionTable).values({
+            session_id: sessionID,
+            project_id: "project",
+            directory: ".",
+            state: "running",
+            lease_expires_at: now + 60_000,
+            time_created: now,
+            time_updated: now,
+          }),
+          db.insert(SessionCommandTable).values({
+            id: "sec_restart_readiness",
+            session_id: sessionID,
+            message_id: MessageID.make("msg_restart_readiness"),
+            project_id: "project",
+            directory: ".",
+            status: "queued",
+            time_created: now,
+            time_updated: now,
+          }),
+          db.insert(SessionInteractionTable).values({
+            id: "interaction_restart_readiness",
+            kind: "question",
+            session_id: sessionID,
+            project_id: "project",
+            directory: ".",
+            state: "pending",
+            request_json: {},
+            time_created: now,
+            time_updated: now,
+          }),
+          db.insert(OpencodeXJobTable).values({
+            id: "job_restart_readiness",
+            kind: "task",
+            status: "claimed",
+            source: "test",
+            time_created: now,
+            time_updated: now,
+          }),
+          db.insert(OpencodeXSwarmTable).values({
+            id: "swarm_restart_readiness",
+            title: "Restart readiness",
+            prompt: "test",
+            status: "running",
+            source: "test",
+            time_created: now,
+            time_updated: now,
+          }),
+        ].map((query) => query.run().pipe(Effect.orDie)),
+        { concurrency: "unbounded" },
+      )
+
+      const blocked = yield* call(() => sdk.global.restartReadiness())
+      expect(blocked.response.status).toBe(200)
+      expect(blocked.data).toMatchObject({
+        ready: false,
+        blockers: {
+          sessionExecutions: true,
+          sessionCommands: true,
+          sessionInteractions: true,
+          jobs: true,
+          swarms: true,
+        },
+      })
+
+      const excludingCaller = yield* call(() =>
+        sdk.global.restartReadiness({ excludeSessionID: sessionID }),
+      )
+      expect(excludingCaller.data).toMatchObject({
+        ready: false,
+        blockers: {
+          sessionExecutions: false,
+          sessionCommands: false,
+          sessionInteractions: false,
+          jobs: true,
+          swarms: true,
+        },
+      })
+
+      yield* Effect.all(
+        [
+          db.update(SessionExecutionTable).set({ state: "idle", completed_at: now }),
+          db.update(SessionCommandTable).set({ status: "succeeded", completed_at: now }),
+          db.update(SessionInteractionTable).set({ state: "replied", responded_at: now }),
+          db.update(OpencodeXJobTable).set({ status: "completed", completed_at: now }),
+          // Reusable planned swarms are definitions, not executing work.
+          db.update(OpencodeXSwarmTable).set({ status: "planned" }),
+        ].map((query) => query.run().pipe(Effect.orDie)),
+        { concurrency: "unbounded" },
+      )
+
+      const ready = yield* call(() => sdk.global.restartReadiness())
+      const health = yield* call(() => sdk.global.health())
+      expect(ready.data).toMatchObject({
+        ready: true,
+        blockers: {
+          sessionExecutions: false,
+          sessionCommands: false,
+          sessionInteractions: false,
+          jobs: false,
+          swarms: false,
+        },
+      })
+      yield* db
+        .insert(SessionInteractionTable)
+        .values({
+          id: "interaction_restart_orphan",
+          kind: "question",
+          session_id: sessionID,
+          project_id: "project",
+          directory: ".",
+          state: "pending",
+          request_json: { id: "interaction_restart_orphan", sessionID, questions: [], executionGeneration: 99 },
+          time_created: now,
+          time_updated: now,
+        })
+        .run()
+        .pipe(Effect.orDie)
+      expect((yield* call(() => sdk.global.restartReadiness())).data).toMatchObject({
+        ready: false,
+        blockers: { sessionInteractions: true },
+      })
+      expect(
+        yield* db
+          .select({ state: SessionInteractionTable.state })
+          .from(SessionInteractionTable)
+          .where(eq(SessionInteractionTable.id, "interaction_restart_orphan"))
+          .get()
+          .pipe(Effect.orDie),
+      ).toEqual({ state: "pending" })
+      // A reusable planned swarm is a definition, not executing work, for both
+      // contracts: restart readiness ignores it, and idle health has ignored
+      // dormant swarms since d2f590c5ab (ACTIVE_SWARM_STATUSES excludes
+      // "planned"), so the daemon reports inactive once everything settles.
+      expect(health.data).toMatchObject({ active: false })
     }),
   )
 
@@ -534,15 +686,52 @@ describe("HttpApi SDK", () => {
   serverPathParity("matches generated SDK session lifecycle routes", (serverPath) =>
     withStandardProject(serverPath, ({ sdk }) =>
       Effect.gen(function* () {
+        const { db } = yield* Database.Service
         const parent = yield* capture(() => sdk.session.create({ title: "parent" }))
         const parentID = String(record(parent.data).id)
         const child = yield* capture(() => sdk.session.create({ title: "child", parentID }))
         const childID = String(record(child.data).id)
+        const childInfo = record(child.data)
+        const now = Date.now()
+        yield* db
+          .insert(SessionExecutionTable)
+          .values({
+            session_id: SessionID.make(childID),
+            project_id: String(childInfo.projectID),
+            directory: String(childInfo.directory),
+            state: "running",
+            owner_id: "remote-owner",
+            generation: 1,
+            lease_expires_at: now + 60_000,
+            started_at: now,
+            time_created: now,
+            time_updated: now,
+          })
+          .run()
+          .pipe(Effect.orDie)
+        const runningDelegation = {
+          opencodex: {
+            delegation: {
+              version: 2,
+              runID: "task8-live-child",
+              parentSessionID: parentID,
+              attempt: 1,
+              phase: "running",
+              ownerID: "remote-owner",
+              background: true,
+              startedAt: now,
+            },
+          },
+        }
+        yield* capture(() => sdk.session.update({ sessionID: childID, metadata: runningDelegation }))
         const get = yield* capture(() => sdk.session.get({ sessionID: parentID }))
         const update = yield* capture(() => sdk.session.update({ sessionID: parentID, title: "renamed" }))
         const roots = yield* capture(() => sdk.session.list({ roots: true, limit: 10 }))
         const all = yield* capture(() => sdk.session.list({ roots: false, limit: 10 }))
         const children = yield* capture(() => sdk.session.children({ sessionID: parentID }))
+        const liveChildren = yield* capture(() => sdk.session.children({ sessionID: parentID, state: "live" }))
+        const liveTree = yield* capture(() => sdk.session.tree({ live: "true" }))
+        const fullTree = yield* capture(() => sdk.session.tree({ live: "false" }))
         const todo = yield* capture(() => sdk.session.todo({ sessionID: parentID }))
         const status = yield* capture(() => sdk.session.status())
         const messages = yield* capture(() => sdk.session.messages({ sessionID: parentID }))
@@ -551,6 +740,26 @@ describe("HttpApi SDK", () => {
         const invalidCursor = yield* capture(() =>
           sdk.session.messages({ sessionID: parentID, limit: 2, before: "bad" }),
         )
+        yield* db
+          .update(SessionExecutionTable)
+          .set({ state: "idle", owner_id: null, lease_expires_at: null, completed_at: Date.now() })
+          .where(eq(SessionExecutionTable.session_id, SessionID.make(childID)))
+          .run()
+          .pipe(Effect.orDie)
+        yield* capture(() =>
+          sdk.session.update({
+            sessionID: childID,
+            metadata: {
+              opencodex: { delegation: { ...runningDelegation.opencodex.delegation, phase: "settled", completedAt: Date.now() } },
+            },
+          }),
+        )
+        const settledChildren = yield* capture(() => sdk.session.children({ sessionID: parentID, state: "live" }))
+        expect(liveChildren.data).toHaveLength(1)
+        expect(record(array(liveChildren.data)[0]).status).toMatchObject({ type: "idle" })
+        expect(record(array(liveTree.data)[0]).children).toHaveLength(1)
+        expect(record(array(fullTree.data)[0]).children).toHaveLength(1)
+        expect(settledChildren.data).toHaveLength(0)
         const deleted = yield* capture(() => sdk.session.delete({ sessionID: childID }))
         const getDeleted = yield* capture(() => sdk.session.get({ sessionID: childID }))
 
@@ -563,12 +772,16 @@ describe("HttpApi SDK", () => {
             roots,
             all,
             children,
+            liveChildren,
+            liveTree,
+            fullTree,
             todo,
             status,
             messages,
             missingGet,
             missingMessages,
             invalidCursor,
+            settledChildren,
             deleted,
             getDeleted,
           }),
@@ -577,6 +790,11 @@ describe("HttpApi SDK", () => {
           rootTitles: sessionTitles(roots.data),
           allTitles: sessionTitles(all.data),
           childCount: array(children.data).length,
+          liveChildStatus: record(array(liveChildren.data)[0]).status,
+          liveChildCount: array(liveChildren.data).length,
+          liveTreeChildCount: array(record(array(liveTree.data)[0]).children).length,
+          fullTreeChildCount: array(record(array(fullTree.data)[0]).children).length,
+          settledChildCount: array(settledChildren.data).length,
           todoCount: array(todo.data).length,
           messageCount: array(messages.data).length,
         }

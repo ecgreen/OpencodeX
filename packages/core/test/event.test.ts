@@ -1,5 +1,6 @@
 import { describe, expect } from "bun:test"
-import { Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect"
+import { Context, Deferred, Duration, Effect, Exit, Fiber, Layer, Schema, Stream } from "effect"
+import * as TestClock from "effect/testing/TestClock"
 import { EventV2 } from "@opencode-ai/core/event"
 import { Database } from "@opencode-ai/core/database/database"
 import { EventSequenceTable, EventTable } from "@opencode-ai/core/event/sql"
@@ -276,10 +277,9 @@ describe("EventV2", () => {
       yield* events.listen((event) => Effect.sync(() => received.push(event)))
 
       const event = yield* db
-        .transaction(
-          () => events.commit(SyncMessage, { id: aggregateID, text: "committed" }),
-          { behavior: "immediate" },
-        )
+        .transaction(() => events.commit(SyncMessage, { id: aggregateID, text: "committed" }), {
+          behavior: "immediate",
+        })
         .pipe(Effect.orDie)
       expect(received).toEqual([])
       expect(
@@ -813,6 +813,107 @@ describe("EventV2", () => {
       })
 
       expect(received[0]?.data).toEqual({ id: aggregateID, text: "replayed" })
+    }),
+  )
+
+  // Task 23 Step 1 (https://github.com/ecgreen/OpencodeX/pull/38). Listeners run
+  // INLINE inside the application barrier, so anything a listener awaits that
+  // itself needs the barrier has to be reentrant. Before the fix it was not:
+  // `EffectBridge.make` captured its context once, outside any barrier, so an
+  // effect run through `bridge.promise` started on a fresh root fiber with
+  // InApplicationBarrier=false and blocked on the single permit its own caller
+  // still held — unbounded, because that caller cannot release until the
+  // bridged call returns.
+  //
+  // This is the core-side half of the acceptance test: it pins the invariant
+  // the fix relies on — a fresh root fiber handed ONLY the caller's
+  // `InApplicationBarrier` reference IS reentrant, so conferring reentrancy
+  // needs nothing else from the caller (notably not `Scope`, which must stay
+  // behind so a bridged call's resources do not outlive it). `packages/core`
+  // cannot import the bridge, so the fresh root fiber below mimics the fixed
+  // `EffectBridge.promise` (packages/opencode/src/effect/bridge.ts:88-97). The
+  // end-to-end regression test that runs the real bridge and fails without the
+  // fix lives in packages/opencode/test/effect/bridge-barrier.test.ts.
+  //
+  // Do not relax the assertion. The TestClock timeout is what turns a
+  // regression into a failed assertion instead of a hung test run. Pairs with
+  // "a bridged root fiber does not inherit barrier reentrancy" below, which
+  // pins the other half: no live context, no reentrancy.
+  it.effect("listener awaiting a bridged barrier acquisition completes", () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2.Service
+      const opened = yield* Deferred.make<void>()
+
+      // The inline listener holds the permit for as long as it awaits, exactly
+      // as a production listener that calls out through the bridge does.
+      yield* events.listen(() =>
+        Effect.gen(function* () {
+          // Exactly what the fixed bridge confers: the caller's reentrancy
+          // reference read off the live fiber, and nothing else.
+          const live = yield* Effect.context()
+          const reentrant = Context.getReferenceUnsafe(live, EventV2.InApplicationBarrier)
+          yield* Effect.promise(() =>
+            Effect.runPromise(
+              events
+                .barrier(Deferred.succeed(opened, undefined), "test:bridged")
+                .pipe(Effect.provideService(EventV2.InApplicationBarrier, reentrant)),
+            ),
+          )
+          return yield* Deferred.await(opened)
+        }),
+      )
+
+      const publish = yield* events.publish(Message, { text: "inline listener" }).pipe(Effect.forkScoped)
+      // Real event-loop turns so the root fiber reaches its outcome before the
+      // TestClock below is allowed to fire the timeout.
+      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+      yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+
+      const settled = yield* Fiber.join(publish).pipe(
+        Effect.timeout(Duration.seconds(30)),
+        Effect.exit,
+        Effect.forkScoped,
+      )
+      yield* Effect.yieldNow
+      yield* TestClock.adjust(Duration.seconds(30))
+      const exit = yield* Fiber.join(settled)
+
+      expect(Exit.isSuccess(exit)).toBe(true)
+    }),
+  )
+
+  it.effect("a bridged root fiber does not inherit barrier reentrancy", () =>
+    Effect.gen(function* () {
+      const events = yield* EventV2.Service
+      // `EffectBridge.make` captures the ambient context once and replays it onto a
+      // brand new root fiber for every `bridge.fork`. Capturing here — outside any
+      // barrier — is exactly what production does.
+      const captured = yield* Effect.context<EventV2.Service>()
+      const entered = new Array<string>()
+      const bridged = events
+        .barrier(
+          Effect.sync(() => {
+            entered.push("inner")
+          }),
+          "test:inner",
+        )
+        .pipe(Effect.provide(captured))
+
+      let forked: Fiber.Fiber<void> | undefined
+      yield* events.barrier(
+        Effect.gen(function* () {
+          forked = Effect.runFork(bridged)
+          // A real event-loop turn. A fiber that had inherited the reentrancy flag
+          // would have pushed "inner" by now instead of queueing on the permit.
+          yield* Effect.promise(() => new Promise<void>((resolve) => setImmediate(resolve)))
+          expect(entered).toEqual([])
+          entered.push("outer")
+        }),
+        "test:outer",
+      )
+
+      yield* Fiber.join(forked!)
+      expect(entered).toEqual(["outer", "inner"])
     }),
   )
 })

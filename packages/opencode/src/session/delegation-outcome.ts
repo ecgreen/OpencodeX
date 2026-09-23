@@ -1,3 +1,5 @@
+import { SessionExecutionOwner } from "./execution-owner"
+
 /**
  * The durable record of how a delegation run ended.
  *
@@ -27,7 +29,10 @@ export const DELEGATION_RECORD_VERSION = 2
 
 export type DelegationOutcome = "completed" | "errored" | "cancelled" | "abandoned"
 
-export type DelegationDelivery = "pending" | "delivered" | "failed"
+export type DelegationDelivery = "pending" | "delivering" | "delivered" | "failed"
+
+/** A crashed recovery claimant is reclaimable after this bounded grace. */
+export const DELEGATION_DELIVERY_CLAIM_GRACE = 30_000
 
 export type DelegationRecord = {
   version: typeof DELEGATION_RECORD_VERSION
@@ -37,18 +42,63 @@ export type DelegationRecord = {
   parentSessionID: string
   parentMessageID?: string
   toolCallID?: string
+  /** How the parent receives this run's result after a reconnect. */
+  mode?: "background" | "foreground"
+  /** Process identity that started this exact run. */
+  ownerID?: string
+  /** Optional display labels captured at delegation time. */
+  role?: string
+  title?: string
+  /** Exact child assistant turn; recovery never infers a result without it. */
+  childMessageID?: string
   /** 1-based; a reused `task_id` session increments across runs. */
   attempt: number
-  phase: "running" | "settled"
+  phase: "running" | "monitoring" | "settled"
   /** Present once settled. Execution settlement, never semantic verification. */
   outcome?: DelegationOutcome
   startedAt: number
+  /** The durable background operation still being monitored after local return. */
+  monitorID?: string
+  monitorChildSessionID?: string
+  monitoringSince?: number
+  checkAfter?: number
   completedAt?: number
   /** Display-only report opening; bounded, but still free-form model text. */
   summary?: string
+  /** Safe provider failure evidence, kept separate from the model's report. */
+  error?: string
   /** Whether the parent workflow durably received the report. */
   deliveryOutcome?: DelegationDelivery
+  deliveryClaimedAt?: number
+  deliveryClaimToken?: string
   deliveredAt?: number
+  /**
+   * A background delegation: the parent was told to carry on and expects the
+   * report as a wake message. Together with `role`/`title` this is what lets
+   * a restarted daemon pick the delivery back up (the in-memory job that
+   * would have delivered it died with the old process).
+   */
+  background?: true
+}
+
+/** Parent-owned, durable evidence for a child failure. */
+export type DelegationFailure = {
+  version: 1
+  runID: string
+  childSessionID: string
+  model: string
+  error: string
+  occurredAt: number
+  retryAt?: number
+}
+
+export function isLiveDelegation(record: DelegationRecord | undefined, runID: string) {
+  return !!(
+    record &&
+    (record.phase === "running" || record.phase === "monitoring") &&
+    record.ownerID &&
+    SessionExecutionOwner.alive(record.ownerID, runID)
+  )
 }
 
 /**
@@ -71,6 +121,11 @@ export function summarizeDelegationReport(text: string | undefined): string | un
   return `${(boundary > DELEGATION_SUMMARY_LIMIT / 2 ? clipped.slice(0, boundary) : clipped).trimEnd()}...`
 }
 
+/** Provider failure evidence is machine-generated, bounded, and whitespace-stable. */
+export function summarizeDelegationError(text: string | undefined): string | undefined {
+  return summarizeDelegationReport(text)
+}
+
 /**
  * The metadata with the delegation record stamped in, preserving everything
  * else `metadata.opencodex` already carries (swarm id, role, depth). The
@@ -84,12 +139,32 @@ export function withDelegationRecord(
 ): Record<string, unknown> {
   const opencodex = isRecord(metadata?.opencodex) ? metadata.opencodex : {}
   const trimmed = summarizeDelegationReport(record.summary)
-  const { summary: _untrimmed, ...rest } = record
+  const error = summarizeDelegationError(record.error)
+  const { summary: _untrimmed, error: _untrimmedError, ...rest } = record
   return {
     ...metadata,
     opencodex: {
       ...opencodex,
-      delegation: { ...rest, ...(trimmed ? { summary: trimmed } : {}) },
+      delegation: { ...rest, ...(trimmed ? { summary: trimmed } : {}), ...(error ? { error } : {}) },
+    },
+  }
+}
+
+/** Adds a child failure to the parent metadata without replacing sibling evidence. */
+export function withDelegationFailure(
+  metadata: Record<string, unknown> | undefined | null,
+  failure: DelegationFailure,
+): Record<string, unknown> {
+  const opencodex = isRecord(metadata?.opencodex) ? metadata.opencodex : {}
+  const failures = isRecord(opencodex.delegationFailures) ? opencodex.delegationFailures : {}
+  return {
+    ...metadata,
+    opencodex: {
+      ...opencodex,
+      delegationFailures: {
+        ...failures,
+        [failure.childSessionID]: { ...failure, error: summarizeDelegationError(failure.error) ?? "request failed" },
+      },
     },
   }
 }
@@ -100,6 +175,7 @@ export function settleDelegation(
   input: {
     outcome: DelegationOutcome
     summary?: string
+    error?: string
     completedAt?: number
     deliveryOutcome?: DelegationDelivery
   },
@@ -110,7 +186,23 @@ export function settleDelegation(
     outcome: input.outcome,
     completedAt: input.completedAt ?? Date.now(),
     ...(input.summary !== undefined ? { summary: input.summary } : {}),
+    ...(input.error !== undefined ? { error: input.error } : {}),
     ...(input.deliveryOutcome ? { deliveryOutcome: input.deliveryOutcome } : {}),
+  }
+}
+
+/** Records that local work returned but its durable external monitor is active. */
+export function monitorDelegation(
+  record: DelegationRecord,
+  input: { monitorID: string; childSessionID: string; since?: number; checkAfter?: number },
+): DelegationRecord {
+  return {
+    ...record,
+    phase: "monitoring",
+    monitorID: input.monitorID,
+    monitorChildSessionID: input.childSessionID,
+    monitoringSince: input.since ?? Date.now(),
+    ...(input.checkAfter !== undefined ? { checkAfter: input.checkAfter } : {}),
   }
 }
 
@@ -134,7 +226,7 @@ function isOutcome(value: unknown): value is DelegationOutcome {
 }
 
 function isDelivery(value: unknown): value is DelegationDelivery {
-  return value === "pending" || value === "delivered" || value === "failed"
+  return value === "pending" || value === "delivering" || value === "delivered" || value === "failed"
 }
 
 /**
@@ -142,37 +234,69 @@ function isDelivery(value: unknown): value is DelegationDelivery {
  * unknown version, a missing identity, or a malformed field reads as no
  * record at all - consumers must degrade to "unknown", never guess success.
  */
-export function delegationRecord(
-  metadata: Record<string, unknown> | undefined | null,
-): DelegationRecord | undefined {
+export function delegationRecord(metadata: Record<string, unknown> | undefined | null): DelegationRecord | undefined {
   const raw = rawDelegation(metadata)
   if (!raw) return undefined
   if (raw.version !== DELEGATION_RECORD_VERSION) return undefined
   if (typeof raw.runID !== "string" || !raw.runID) return undefined
   if (typeof raw.parentSessionID !== "string" || !raw.parentSessionID) return undefined
   if (typeof raw.attempt !== "number" || !Number.isFinite(raw.attempt) || raw.attempt < 1) return undefined
-  if (raw.phase !== "running" && raw.phase !== "settled") return undefined
+  if (raw.phase !== "running" && raw.phase !== "monitoring" && raw.phase !== "settled") return undefined
   if (typeof raw.startedAt !== "number" || !Number.isFinite(raw.startedAt)) return undefined
   if (raw.outcome !== undefined && !isOutcome(raw.outcome)) return undefined
   if (raw.completedAt !== undefined && (typeof raw.completedAt !== "number" || !Number.isFinite(raw.completedAt)))
     return undefined
   if (raw.deliveryOutcome !== undefined && !isDelivery(raw.deliveryOutcome)) return undefined
+  if (raw.phase === "settled" && (!isOutcome(raw.outcome) || typeof raw.completedAt !== "number")) return undefined
+  if (
+    raw.phase === "running" &&
+    (raw.outcome !== undefined ||
+      raw.completedAt !== undefined ||
+      raw.deliveryOutcome !== undefined ||
+      raw.deliveryClaimedAt !== undefined ||
+      raw.deliveryClaimToken !== undefined ||
+      raw.deliveredAt !== undefined)
+  )
+    return undefined
   return {
     version: DELEGATION_RECORD_VERSION,
     runID: raw.runID,
     parentSessionID: raw.parentSessionID,
     ...(typeof raw.parentMessageID === "string" ? { parentMessageID: raw.parentMessageID } : {}),
     ...(typeof raw.toolCallID === "string" ? { toolCallID: raw.toolCallID } : {}),
+    ...(raw.mode === "background" || raw.mode === "foreground" ? { mode: raw.mode } : {}),
+    ...(typeof raw.ownerID === "string" ? { ownerID: raw.ownerID } : {}),
+    ...(typeof raw.role === "string" ? { role: raw.role } : {}),
+    ...(typeof raw.title === "string" ? { title: raw.title } : {}),
+    ...(typeof raw.childMessageID === "string" ? { childMessageID: raw.childMessageID } : {}),
     attempt: raw.attempt,
     phase: raw.phase,
     ...(raw.outcome !== undefined ? { outcome: raw.outcome } : {}),
     startedAt: raw.startedAt,
+    ...(typeof raw.monitorID === "string" && raw.monitorID ? { monitorID: raw.monitorID } : {}),
+    ...(typeof raw.monitorChildSessionID === "string" && raw.monitorChildSessionID
+      ? { monitorChildSessionID: raw.monitorChildSessionID }
+      : {}),
+    ...(typeof raw.monitoringSince === "number" && Number.isFinite(raw.monitoringSince)
+      ? { monitoringSince: raw.monitoringSince }
+      : {}),
+    ...(typeof raw.checkAfter === "number" && Number.isFinite(raw.checkAfter) ? { checkAfter: raw.checkAfter } : {}),
     ...(raw.completedAt !== undefined ? { completedAt: raw.completedAt } : {}),
     ...(typeof raw.summary === "string" && raw.summary ? { summary: raw.summary } : {}),
+    ...(typeof raw.error === "string" && raw.error ? { error: raw.error } : {}),
     ...(raw.deliveryOutcome !== undefined ? { deliveryOutcome: raw.deliveryOutcome } : {}),
+    ...(typeof raw.deliveryClaimedAt === "number" && Number.isFinite(raw.deliveryClaimedAt)
+      ? { deliveryClaimedAt: raw.deliveryClaimedAt }
+      : {}),
+    ...(typeof raw.deliveryClaimToken === "string" && raw.deliveryClaimToken
+      ? { deliveryClaimToken: raw.deliveryClaimToken }
+      : {}),
     ...(typeof raw.deliveredAt === "number" && Number.isFinite(raw.deliveredAt)
       ? { deliveredAt: raw.deliveredAt }
       : {}),
+    ...(raw.background === true ? { background: true as const } : {}),
+    ...(typeof raw.role === "string" && raw.role ? { role: raw.role } : {}),
+    ...(typeof raw.title === "string" && raw.title ? { title: raw.title } : {}),
   }
 }
 
@@ -191,9 +315,7 @@ export function legacyDelegationOutcome(
  * legacy stamps normalized (`succeeded` -> `completed`, `failed` ->
  * `errored`). A record still `running` has no outcome yet.
  */
-export function delegationOutcome(
-  metadata: Record<string, unknown> | undefined | null,
-): DelegationOutcome | undefined {
+export function delegationOutcome(metadata: Record<string, unknown> | undefined | null): DelegationOutcome | undefined {
   const record = delegationRecord(metadata)
   if (record) return record.phase === "settled" ? record.outcome : undefined
   const legacy = legacyDelegationOutcome(metadata)
@@ -203,9 +325,7 @@ export function delegationOutcome(
 }
 
 /** Reads the recorded report summary, whichever record shape carried it. */
-export function delegationSummary(
-  metadata: Record<string, unknown> | undefined | null,
-): string | undefined {
+export function delegationSummary(metadata: Record<string, unknown> | undefined | null): string | undefined {
   const raw = rawDelegation(metadata)
   if (!raw) return undefined
   const summary = raw.summary

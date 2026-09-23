@@ -22,7 +22,7 @@ import { iife } from "@/util/iife"
 import { Global } from "@opencode-ai/core/global"
 import path from "path"
 import { pathToFileURL } from "url"
-import { Effect, Layer, Context, Schema, Types } from "effect"
+import { Effect, Layer, Context, Schema, Types, Semaphore } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { EffectPromise } from "@/effect/promise"
@@ -227,8 +227,12 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
     "github-copilot": () =>
       Effect.succeed({
         autoload: false,
-        async getModel(sdk: any, modelID: string, _options?: Record<string, any>) {
+        async getModel(sdk: any, modelID: string, _options?: Record<string, any>, model?: Model) {
           if (sdk.responses === undefined && sdk.chat === undefined) return sdk.languageModel(modelID)
+          if (model && "endpoint" in model.api) {
+            if (model.api.endpoint === "responses" && sdk.responses) return sdk.responses(modelID)
+            if (model.api.endpoint === "chat" && sdk.chat) return sdk.chat(modelID)
+          }
           const match = /^gpt-(\d+)/.exec(modelID)
           if (match && Number(match[1]) >= 5 && !modelID.startsWith("gpt-5-mini")) return sdk.responses(modelID)
           return sdk.chat(modelID)
@@ -840,7 +844,7 @@ function custom(dep: CustomDep): Record<string, CustomLoader> {
         apiKey: apiToken,
         ...(Object.values(opts).some((v) => v !== undefined) ? { options: opts } : {}),
       })
-      const unified = createUnified()
+      const unified = createUnified({ apiKey: apiToken })
 
       return {
         autoload: true,
@@ -983,13 +987,15 @@ export const ConfigProvidersResult = Schema.Struct({
 export type ConfigProvidersResult = Types.DeepMutable<Schema.Schema.Type<typeof ConfigProvidersResult>>
 
 export function toPublicInfo(provider: Info): Info {
-  return JSON.parse(
+  const result = JSON.parse(
     JSON.stringify(provider, (_, value) => {
       if (typeof value === "function" || typeof value === "symbol" || value === undefined) return undefined
       if (typeof value === "bigint") return value.toString()
       return value
     }),
   )
+  delete result.key
+  return result
 }
 
 export function defaultModelIDs<T extends { models: Record<string, { id: string }> }>(providers: Record<string, T>) {
@@ -1229,6 +1235,8 @@ export interface Interface {
 }
 
 interface State {
+  authRevision: string
+  catalogSource: Record<string, ModelsDev.Provider>
   models: Map<string, LanguageModelV3>
   providers: Record<ProviderV2.ID, Info>
   catalog: Record<ProviderV2.ID, Info>
@@ -1409,6 +1417,7 @@ export const layer = Layer.effect(
     const modelsDevSvc = yield* ModelsDev.Service
     const runtimeFlags = yield* RuntimeFlags.Service
     const database = yield* Database.Service
+    const refreshLock = Semaphore.makeUnsafe(1)
 
     const state = yield* InstanceState.make<State>(() =>
       Effect.gen(function* () {
@@ -1416,6 +1425,7 @@ export const layer = Layer.effect(
         const bridge = yield* EffectBridge.make()
         const cfg = yield* config.get()
         const modelsDev = yield* modelsDevSvc.get()
+        const authSnapshot = yield* auth.snapshot().pipe(Effect.orDie)
         const catalog = mapValues(modelsDev, fromModelsDevProvider)
         const database = mapValues(catalog, toPublicInfo)
         addLocalProviders(database)
@@ -1606,8 +1616,7 @@ export const layer = Layer.effect(
         }
 
         // load apikeys
-        const auths = yield* auth.all().pipe(Effect.orDie)
-        for (const [id, provider] of Object.entries(auths)) {
+        for (const [id, provider] of Object.entries(authSnapshot.records)) {
           const providerID = ProviderV2.ID.make(id)
           if (disabled.has(providerID)) continue
           if (provider.type === "api") {
@@ -1690,7 +1699,16 @@ export const layer = Layer.effect(
 
         yield* Effect.promise(() =>
           refreshLocalProviders({
-            state: { models: languages, providers, catalog, sdk, modelLoaders, varsLoaders },
+            state: {
+              authRevision: authSnapshot.revision,
+              catalogSource: modelsDev,
+              models: languages,
+              providers,
+              catalog,
+              sdk,
+              modelLoaders,
+              varsLoaders,
+            },
             config: cfg,
             env: envs,
             enableExperimentalModels: runtimeFlags.enableExperimentalModels,
@@ -1749,6 +1767,8 @@ export const layer = Layer.effect(
         }
 
         return {
+          authRevision: authSnapshot.revision,
+          catalogSource: modelsDev,
           models: languages,
           providers,
           catalog,
@@ -1758,6 +1778,27 @@ export const layer = Layer.effect(
         }
       }),
     )
+
+    const getState = Effect.fn("Provider.getState")(function* () {
+      const current = yield* InstanceState.get(state)
+      if (
+        current.catalogSource === (yield* modelsDevSvc.get()) &&
+        current.authRevision === (yield* auth.snapshot().pipe(Effect.orDie)).revision
+      )
+        return current
+      return yield* refreshLock.withPermits(1)(
+        Effect.gen(function* () {
+          const latest = yield* InstanceState.get(state)
+          if (
+            latest.catalogSource === (yield* modelsDevSvc.get()) &&
+            latest.authRevision === (yield* auth.snapshot().pipe(Effect.orDie)).revision
+          )
+            return latest
+          yield* InstanceState.invalidate(state)
+          return yield* InstanceState.get(state)
+        }),
+      )
+    })
 
     /**
      * Swarms are user data, so the "swarm" provider is rebuilt from the
@@ -1800,7 +1841,7 @@ export const layer = Layer.effect(
     })
 
     const list = Effect.fn("Provider.list")(function* () {
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       const cfg = yield* config.get()
       const envs = yield* env.all()
       yield* Effect.promise(() =>
@@ -1976,11 +2017,11 @@ export const layer = Layer.effect(
     }
 
     const getProvider = Effect.fn("Provider.getProvider")((providerID: ProviderV2.ID) =>
-      InstanceState.use(state, (s) => s.providers[providerID]),
+      Effect.map(getState(), (s) => s.providers[providerID]),
     )
 
     const getModel = Effect.fn("Provider.getModel")(function* (providerID: ProviderV2.ID, modelID: ProviderV2.ModelID) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       // A swarm model is a facade: resolve it to the orchestrator's real model
       // so SDK auth, pricing, and limits all come from the actual provider.
       // Rewrites the ids in place instead of recursing so the rest of the
@@ -2030,7 +2071,7 @@ export const layer = Layer.effect(
     })
 
     const getLanguage = Effect.fn("Provider.getLanguage")(function* (model: Model) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       const envs = yield* env.all()
       const key = `${model.providerID}/${model.id}`
       if (s.models.has(key)) return s.models.get(key)!
@@ -2056,7 +2097,7 @@ export const layer = Layer.effect(
     })
 
     const closest = Effect.fn("Provider.closest")(function* (providerID: ProviderV2.ID, query: string[]) {
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       const provider = s.providers[providerID]
       if (!provider) return undefined
       for (const item of query) {
@@ -2077,7 +2118,7 @@ export const layer = Layer.effect(
         )
       }
 
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       const provider = s.providers[providerID]
       if (!provider) return undefined
 
@@ -2129,7 +2170,7 @@ export const layer = Layer.effect(
       const cfg = yield* config.get()
       if (cfg.model) return parseModel(cfg.model)
 
-      const s = yield* InstanceState.get(state)
+      const s = yield* getState()
       const recent = yield* fs.readJson(path.join(Global.Path.state, "model.json")).pipe(
         Effect.map((x): { providerID: ProviderV2.ID; modelID: ProviderV2.ModelID }[] => {
           if (!isRecord(x) || !Array.isArray(x.recent)) return []

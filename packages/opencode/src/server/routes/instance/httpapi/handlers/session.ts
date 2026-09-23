@@ -10,7 +10,9 @@ import { MessageV2 } from "@/session/message-v2"
 import { SessionPrompt } from "@/session/prompt"
 import { SessionRevert } from "@/session/revert"
 import { SessionRunState } from "@/session/run-state"
+import { SessionActivity } from "@/session/activity"
 import { SessionStatus } from "@/session/status"
+import { DelegationRetry } from "@/session/delegation-retry"
 import { SessionSummary } from "@/session/summary"
 import { Todo } from "@/session/todo"
 import { MessageID, PartID, SessionID } from "@/session/schema"
@@ -24,6 +26,7 @@ import * as Log from "@opencode-ai/core/util/log"
 import { InstanceHttpApi } from "../api"
 import {
   CommandPayload,
+  ChildrenQuery,
   DiffQuery,
   ForkPayload,
   InitPayload,
@@ -34,9 +37,10 @@ import {
   RevertPayload,
   ShellPayload,
   SummarizePayload,
+  TreeQuery,
   UpdatePayload,
 } from "../groups/session"
-import { PermissionNotFoundError } from "../errors"
+import { ApiValidationError, PermissionNotFoundError } from "../errors"
 import * as SessionError from "./session-errors"
 
 const tryParseJson = (text: string) =>
@@ -58,6 +62,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const agentSvc = yield* Agent.Service
     const permissionSvc = yield* Permission.Service
     const statusSvc = yield* SessionStatus.Service
+    const activity = yield* SessionActivity.Service
     const todoSvc = yield* Todo.Service
     const summary = yield* SessionSummary.Service
 
@@ -106,9 +111,35 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* requireSession(ctx.params.sessionID)
     })
 
-    const children = Effect.fn("SessionHttpApi.children")(function* (ctx: { params: { sessionID: SessionID } }) {
+    const children = Effect.fn("SessionHttpApi.children")(function* (ctx: {
+      params: { sessionID: SessionID }
+      query: typeof ChildrenQuery.Type
+    }) {
       yield* requireSession(ctx.params.sessionID)
-      return yield* session.children(ctx.params.sessionID)
+      const projected = yield* activity.project(yield* session.children(ctx.params.sessionID))
+      return projected.filter((child) => ctx.query.state !== "live" || child.live).map((child) => child.session)
+    })
+
+    const tree = Effect.fn("SessionHttpApi.tree")(function* (ctx: { query: typeof TreeQuery.Type }) {
+      const roots = yield* session.list({
+        directory: ctx.query.scope === "project" ? undefined : ctx.query.directory,
+        scope: ctx.query.scope,
+        path: ctx.query.path,
+        roots: true,
+        start: ctx.query.start,
+        search: ctx.query.search,
+        limit: ctx.query.limit,
+      })
+      const children = yield* session.childrenByParents(roots.map((root) => root.id))
+      const projected = yield* activity.project([...roots, ...children.values().flatMap((items) => items)])
+      const byID = new Map(projected.map((item) => [item.session.id, item]))
+      return roots.map((root) => ({
+        ...byID.get(root.id)!.session,
+        children: (children.get(root.id) ?? [])
+          .map((child) => byID.get(child.id)!)
+          .filter((child) => ctx.query.live === false || child.live)
+          .map((child) => child.session),
+      }))
     })
 
     const todo = Effect.fn("SessionHttpApi.todo")(function* (ctx: { params: { sessionID: SessionID } }) {
@@ -137,8 +168,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         })
       }
       yield* requireSession(ctx.params.sessionID)
+      const capParts = (items: readonly SessionLegacy.WithParts[]) =>
+        ctx.query.partBudget === undefined ? [...items] : MessageV2.truncateToolOutputs(items, ctx.query.partBudget)
       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
-        return yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID }))
+        return capParts(yield* SessionError.mapStorageNotFound(session.messages({ sessionID: ctx.params.sessionID })))
       }
 
       const page = yield* SessionError.mapStorageNotFound(
@@ -155,7 +188,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
             before: ctx.query.before,
           }),
       )
-      if (!page.cursor) return page.items
+      if (!page.cursor) return capParts(page.items)
 
       const request = yield* HttpServerRequest.HttpServerRequest
       // toURL() honors the Host + x-forwarded-proto headers, so the Link
@@ -164,7 +197,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       url.searchParams.set("limit", ctx.query.limit.toString())
       if (ctx.query.renderBudget !== undefined) url.searchParams.set("renderBudget", ctx.query.renderBudget.toString())
       url.searchParams.set("before", page.cursor)
-      return HttpServerResponse.jsonUnsafe(page.items, {
+      if (ctx.query.partBudget !== undefined) url.searchParams.set("partBudget", ctx.query.partBudget.toString())
+      return HttpServerResponse.jsonUnsafe(capParts(page.items), {
         headers: {
           "Access-Control-Expose-Headers": "Link, X-Next-Cursor",
           Link: `<${url.toString()}>; rel="next"`,
@@ -181,7 +215,21 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       )
     })
 
+    /**
+     * A stored agent name is forwarded onto every background report, question
+     * notification and retry prompt for the session; an unregistered one made
+     * all of those throw "Agent not found" (OpencodeX-557), so it is rejected here.
+     */
+    const requireRegisteredAgent = Effect.fn("SessionHttpApi.requireRegisteredAgent")(function* (agent: string) {
+      if (yield* agentSvc.get(agent)) return
+      const registered = (yield* agentSvc.list()).map((info) => info.name)
+      yield* new ApiValidationError({
+        message: `Agent not found: "${agent}". Registered agents: ${registered.join(", ")}`,
+      })
+    })
+
     const create = Effect.fn("SessionHttpApi.create")(function* (ctx: { payload?: Session.CreateInput }) {
+      if (ctx.payload?.agent !== undefined) yield* requireRegisteredAgent(ctx.payload.agent)
       const created = yield* session.create(ctx.payload)
       yield* warpToHub(created)
       return created
@@ -216,6 +264,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       payload: typeof UpdatePayload.Type
     }) {
       const current = yield* requireSession(ctx.params.sessionID)
+      if (ctx.payload.agent !== undefined && ctx.payload.agent !== null)
+        yield* requireRegisteredAgent(ctx.payload.agent)
       if (ctx.payload.title !== undefined) {
         yield* session.setTitle({ sessionID: ctx.params.sessionID, title: ctx.payload.title })
       }
@@ -238,6 +288,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         yield* session.setModel({ sessionID: ctx.params.sessionID, model: ctx.payload.model ?? undefined })
       }
       if (ctx.payload.agent !== undefined) {
+        // null clears the field; setAgent writes NULL for undefined.
         yield* session.setAgent({ sessionID: ctx.params.sessionID, agent: ctx.payload.agent ?? undefined })
       }
       if (ctx.payload.time?.archived !== undefined) {
@@ -275,6 +326,17 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     const abort = Effect.fn("SessionHttpApi.abort")(function* (ctx: { params: { sessionID: SessionID } }) {
       yield* promptSvc.cancel(ctx.params.sessionID)
       return true
+    })
+
+    const cancelQueued = Effect.fn("SessionHttpApi.cancelQueued")(function* (ctx: {
+      params: { sessionID: SessionID; messageID: MessageID }
+    }) {
+      yield* requireSession(ctx.params.sessionID)
+      const outcome = yield* promptSvc.cancelQueued({
+        sessionID: ctx.params.sessionID,
+        messageID: ctx.params.messageID,
+      })
+      return { outcome }
     })
 
     const init = Effect.fn("SessionHttpApi.init")(function* (ctx: {
@@ -341,6 +403,20 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
         .promptAsync({ ...ctx.payload, sessionID: ctx.params.sessionID })
         .pipe(Effect.mapError(() => new HttpApiError.BadRequest({})))
       return HttpApiSchema.NoContent.make()
+    })
+
+    const retryChild = Effect.fn("SessionHttpApi.retryChild")(function* (ctx: {
+      params: { sessionID: SessionID; childSessionID: SessionID }
+    }) {
+      return yield* DelegationRetry.retryBlockedChild({
+        parentSessionID: ctx.params.sessionID,
+        childSessionID: ctx.params.childSessionID,
+      }).pipe(
+        Effect.catchTags({
+          "DelegationRetry.RetryError": () => Effect.fail(new HttpApiError.BadRequest({})),
+          NotFoundError: () => Effect.fail(new HttpApiError.BadRequest({})),
+        }),
+      )
     })
 
     const command = Effect.fn("SessionHttpApi.command")(function* (ctx: {
@@ -428,6 +504,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
     return handlers
       .handle("list", list)
       .handle("status", status)
+      .handle("tree", tree)
       .handle("get", get)
       .handle("children", children)
       .handle("todo", todo)
@@ -439,10 +516,12 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       .handle("update", update)
       .handleRaw("fork", forkRaw)
       .handle("abort", abort)
+      .handle("cancelQueued", cancelQueued)
       .handle("init", init)
       .handle("summarize", summarize)
       .handle("prompt", prompt)
       .handle("promptAsync", promptAsync)
+      .handle("retryChild", retryChild)
       .handle("command", command)
       .handle("shell", shell)
       .handle("revert", revert)

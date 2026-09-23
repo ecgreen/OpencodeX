@@ -79,6 +79,8 @@ import type {
   GlobalGuiBridgeUnregisterResponses,
   GlobalHealthErrors,
   GlobalHealthResponses,
+  GlobalRestartReadinessErrors,
+  GlobalRestartReadinessResponses,
   GlobalUpgradeErrors,
   GlobalUpgradeResponses,
   InstanceDisposeErrors,
@@ -364,8 +366,12 @@ import type {
   QuestionReplyResponses,
   SessionAbortErrors,
   SessionAbortResponses,
+  SessionCancelQueuedErrors,
+  SessionCancelQueuedResponses,
   SessionChildrenErrors,
   SessionChildrenResponses,
+  SessionChildRetryErrors,
+  SessionChildRetryResponses,
   SessionCommandErrors,
   SessionCommandResponses,
   SessionCreateErrors,
@@ -403,6 +409,8 @@ import type {
   SessionSummarizeResponses,
   SessionTodoErrors,
   SessionTodoResponses,
+  SessionTreeErrors,
+  SessionTreeResponses,
   SessionUnrevertErrors,
   SessionUnrevertResponses,
   SessionUpdateErrors,
@@ -410,6 +418,8 @@ import type {
   SubtaskPartInput,
   SyncHistoryListErrors,
   SyncHistoryListResponses,
+  SyncHistoryPageErrors,
+  SyncHistoryPageResponses,
   SyncReplayErrors,
   SyncReplayResponses,
   SyncStartErrors,
@@ -920,6 +930,29 @@ export class Global extends HeyApiClient {
     return (options?.client ?? this.client).get<GlobalHealthResponses, GlobalHealthErrors, ThrowOnError>({
       url: "/global/health",
       ...options,
+    })
+  }
+
+  /**
+   * Check restart readiness
+   *
+   * Check whether authoritative session and automation work is idle before restarting the server.
+   */
+  public restartReadiness<ThrowOnError extends boolean = false>(
+    parameters?: {
+      excludeSessionID?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams([parameters], [{ args: [{ in: "query", key: "excludeSessionID" }] }])
+    return (options?.client ?? this.client).get<
+      GlobalRestartReadinessResponses,
+      GlobalRestartReadinessErrors,
+      ThrowOnError
+    >({
+      url: "/global/restart-readiness",
+      ...options,
+      ...params,
     })
   }
 
@@ -2984,8 +3017,10 @@ export class SessionState extends HeyApiClient {
     parameters: {
       sessionID: string
       expectedReviewedFiles?: Array<string>
+      expectedRevision?: number
       seenAt?: number
       reviewedAt?: number
+      markedUnread?: boolean
       reviewedFiles?: Array<string>
     },
     options?: Options<never, ThrowOnError>,
@@ -2997,8 +3032,10 @@ export class SessionState extends HeyApiClient {
           args: [
             { in: "path", key: "sessionID" },
             { in: "body", key: "expectedReviewedFiles" },
+            { in: "body", key: "expectedRevision" },
             { in: "body", key: "seenAt" },
             { in: "body", key: "reviewedAt" },
+            { in: "body", key: "markedUnread" },
             { in: "body", key: "reviewedFiles" },
           ],
         },
@@ -5905,6 +5942,40 @@ export class Provider extends HeyApiClient {
   }
 }
 
+export class Child extends HeyApiClient {
+  /**
+   * Retry a blocked child using its swarm role routes
+   */
+  public retry<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      childSessionID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "childSessionID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionChildRetryResponses, SessionChildRetryErrors, ThrowOnError>({
+      url: "/session/{sessionID}/child/{childSessionID}/retry",
+      ...options,
+      ...params,
+    })
+  }
+}
+
 export class Session3 extends HeyApiClient {
   /**
    * List sessions
@@ -6036,6 +6107,48 @@ export class Session3 extends HeyApiClient {
   }
 
   /**
+   * Get session tree
+   *
+   * Retrieve root sessions with direct children and derived status.
+   */
+  public tree<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      scope?: "project"
+      path?: string
+      start?: string
+      search?: string
+      limit?: string
+      live?: "true" | "false"
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "query", key: "scope" },
+            { in: "query", key: "path" },
+            { in: "query", key: "start" },
+            { in: "query", key: "search" },
+            { in: "query", key: "limit" },
+            { in: "query", key: "live" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).get<SessionTreeResponses, SessionTreeErrors, ThrowOnError>({
+      url: "/session/tree",
+      ...options,
+      ...params,
+    })
+  }
+
+  /**
    * Delete session
    *
    * Delete a session and permanently remove all associated data, including messages and history.
@@ -6159,13 +6272,14 @@ export class Session3 extends HeyApiClient {
   /**
    * Get session children
    *
-   * Retrieve all child sessions that were forked from the specified parent session.
+   * Retrieve direct child sessions with derived status; state=live returns active children only.
    */
   public children<ThrowOnError extends boolean = false>(
     parameters: {
       sessionID: string
       directory?: string
       workspace?: string
+      state?: "all" | "live"
     },
     options?: Options<never, ThrowOnError>,
   ) {
@@ -6177,6 +6291,7 @@ export class Session3 extends HeyApiClient {
             { in: "path", key: "sessionID" },
             { in: "query", key: "directory" },
             { in: "query", key: "workspace" },
+            { in: "query", key: "state" },
           ],
         },
       ],
@@ -6266,6 +6381,7 @@ export class Session3 extends HeyApiClient {
       workspace?: string
       limit?: number
       renderBudget?: number
+      partBudget?: string
       before?: string
     },
     options?: Options<never, ThrowOnError>,
@@ -6280,6 +6396,7 @@ export class Session3 extends HeyApiClient {
             { in: "query", key: "workspace" },
             { in: "query", key: "limit" },
             { in: "query", key: "renderBudget" },
+            { in: "query", key: "partBudget" },
             { in: "query", key: "before" },
           ],
         },
@@ -6495,6 +6612,42 @@ export class Session3 extends HeyApiClient {
       ...options,
       ...params,
     })
+  }
+
+  /**
+   * Cancel a queued message
+   *
+   * Withdraw a message that is still waiting in this session's queue. Returns `running` when its turn already started (use abort instead) and `settled` when it already ran.
+   */
+  public cancelQueued<ThrowOnError extends boolean = false>(
+    parameters: {
+      sessionID: string
+      messageID: string
+      directory?: string
+      workspace?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "path", key: "sessionID" },
+            { in: "path", key: "messageID" },
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SessionCancelQueuedResponses, SessionCancelQueuedErrors, ThrowOnError>(
+      {
+        url: "/session/{sessionID}/message/{messageID}/cancel",
+        ...options,
+        ...params,
+      },
+    )
   }
 
   /**
@@ -6827,6 +6980,11 @@ export class Session3 extends HeyApiClient {
       ...params,
     })
   }
+
+  private _child?: Child
+  get child(): Child {
+    return (this._child ??= new Child({ client: this.client }))
+  }
 }
 
 export class Part extends HeyApiClient {
@@ -6910,7 +7068,7 @@ export class History extends HeyApiClient {
   /**
    * List sync events
    *
-   * List sync events. Keys in `state` are aggregate IDs the client already knows about, values are the last known sequence ID. Events with seq > value are returned for those aggregates. Aggregates not listed in the input get their full history. When the optional `directory` query parameter is set, the journal is scoped to sessions that belong to that directory; otherwise the full journal is returned.
+   * List one bounded page of sync events. Keys in `state` are aggregate IDs the client already knows about, values are the last known sequence ID. Events with seq > value are returned for those aggregates. Aggregates not listed in the input begin at their first retained event. Advance the per-aggregate sequence values from each response and repeat until a page contains fewer than 512 events. When the optional `directory` query parameter is set, the journal is scoped to sessions that belong to that directory; otherwise the full journal is returned.
    */
   public list<ThrowOnError extends boolean = false>(
     parameters?: {
@@ -6936,6 +7094,47 @@ export class History extends HeyApiClient {
     )
     return (options?.client ?? this.client).post<SyncHistoryListResponses, SyncHistoryListErrors, ThrowOnError>({
       url: "/sync/history",
+      ...options,
+      ...params,
+      headers: {
+        "Content-Type": "application/json",
+        ...options?.headers,
+        ...params.headers,
+      },
+    })
+  }
+
+  /**
+   * Page sync events
+   *
+   * List one bounded, snapshot-fenced page of sync events. Pass the opaque `next` cursor unchanged until it is null. The `state` revision vector filters events the caller already has.
+   */
+  public page<ThrowOnError extends boolean = false>(
+    parameters?: {
+      directory?: string
+      workspace?: string
+      state?: {
+        [key: string]: number
+      }
+      cursor?: string
+    },
+    options?: Options<never, ThrowOnError>,
+  ) {
+    const params = buildClientParams(
+      [parameters],
+      [
+        {
+          args: [
+            { in: "query", key: "directory" },
+            { in: "query", key: "workspace" },
+            { in: "body", key: "state" },
+            { in: "body", key: "cursor" },
+          ],
+        },
+      ],
+    )
+    return (options?.client ?? this.client).post<SyncHistoryPageResponses, SyncHistoryPageErrors, ThrowOnError>({
+      url: "/sync/history/page",
       ...options,
       ...params,
       headers: {

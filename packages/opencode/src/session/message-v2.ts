@@ -492,7 +492,10 @@ export const messageWithChildren = Effect.fn("MessageV2.messageWithChildren")(fu
     .where(
       and(
         eq(MessageTable.session_id, input.sessionID),
-        or(eq(MessageTable.id, input.messageID), eq(sql`json_extract(${MessageTable.data}, '$.parentID')`, input.messageID)),
+        or(
+          eq(MessageTable.id, input.messageID),
+          eq(sql`json_extract(${MessageTable.data}, '$.parentID')`, input.messageID),
+        ),
       ),
     )
     .orderBy(MessageTable.time_created, MessageTable.id)
@@ -603,10 +606,19 @@ function valueWeight(value: unknown, cap: number): number {
   if (typeof value === "string") return textWeight(value, cap)
   if (typeof value === "number" || typeof value === "boolean") return 24
   if (Array.isArray(value)) {
-    return Math.min(cap, value.reduce((total, item) => total + valueWeight(item, Math.max(400, cap - total)), 0))
+    return Math.min(
+      cap,
+      value.reduce((total, item) => total + valueWeight(item, Math.max(400, cap - total)), 0),
+    )
   }
   if (typeof value === "object" && value !== null) {
-    return Math.min(cap, Object.values(value as Record<string, unknown>).reduce((total: number, item) => total + valueWeight(item, Math.max(400, cap - total)), 0))
+    return Math.min(
+      cap,
+      Object.values(value as Record<string, unknown>).reduce(
+        (total: number, item) => total + valueWeight(item, Math.max(400, cap - total)),
+        0,
+      ),
+    )
   }
   return 8
 }
@@ -618,8 +630,9 @@ export function stream(sessionID: SessionID) {
     let before: string | undefined
     while (true) {
       const next = yield* page({ sessionID, limit: size, before }).pipe(
-        Effect.catchIf((error): error is NotFoundError => NotFoundError.isInstance(error), () =>
-          Effect.succeed({ items: [] as WithParts[], more: false, cursor: undefined }),
+        Effect.catchIf(
+          (error): error is NotFoundError => NotFoundError.isInstance(error),
+          () => Effect.succeed({ items: [] as WithParts[], more: false, cursor: undefined }),
         ),
       )
       if (next.items.length === 0) break
@@ -722,23 +735,29 @@ export const filterCompactedEffect = Effect.fnUntraced(function* (sessionID: Ses
 
 // filterCompacted reorders messages for model consumption
 // ([compaction-user, summary, ...retained tail..., continue-user]), so array
-// position is not chronological. Derive each binding by max id (MessageID
-// is monotonic via MessageID.ascending) so a pre-compaction overflowing tail
-// assistant doesn't get mistaken for the most recent turn. tasks are
+// position is not chronological. Derive each binding by persisted creation
+// time so a pre-compaction overflowing tail assistant doesn't get mistaken
+// for the most recent turn. Message IDs wrap and cannot order long-lived
+// sessions. tasks are
 // compaction/subtask parts attached to user messages newer than the latest
 // finished assistant — i.e. unprocessed work.
+export function isAfter(a: Info, b: Info) {
+  if (a.time.created !== b.time.created) return a.time.created > b.time.created
+  return a.id > b.id
+}
+
 export function latest(msgs: WithParts[]) {
   let user: User | undefined
   let assistant: Assistant | undefined
   let finished: Assistant | undefined
   for (const msg of msgs) {
     const info = msg.info
-    if (info.role === "user" && (!user || info.id > user.id)) user = info
-    if (info.role === "assistant" && (!assistant || info.id > assistant.id)) assistant = info
-    if (info.role === "assistant" && info.finish && (!finished || info.id > finished.id)) finished = info
+    if (info.role === "user" && (!user || isAfter(info, user))) user = info
+    if (info.role === "assistant" && (!assistant || isAfter(info, assistant))) assistant = info
+    if (info.role === "assistant" && info.finish && (!finished || isAfter(info, finished))) finished = info
   }
   const tasks = msgs.flatMap((m) =>
-    finished && m.info.id <= finished.id
+    finished && !isAfter(m.info, finished)
       ? []
       : m.parts.filter((p): p is CompactionPart | SubtaskPart => p.type === "compaction" || p.type === "subtask"),
   )
@@ -762,6 +781,34 @@ function fromStreamError(e: unknown) {
       message: parsed.message,
       isRetryable: parsed.isRetryable,
       responseBody: parsed.responseBody,
+    },
+    { cause: e },
+  ).toObject()
+}
+
+function fromAPICallError(e: APICallError, ctx: { providerID: ProviderV2.ID }) {
+  const parsed = ProviderError.parseAPICallError({
+    providerID: ctx.providerID,
+    error: e,
+  })
+  if (parsed.type === "context_overflow") {
+    return new ContextOverflowError(
+      {
+        message: parsed.message,
+        responseBody: parsed.responseBody,
+      },
+      { cause: e },
+    ).toObject()
+  }
+
+  return new APIError(
+    {
+      message: parsed.message,
+      statusCode: parsed.statusCode,
+      isRetryable: parsed.isRetryable,
+      responseHeaders: parsed.responseHeaders,
+      responseBody: parsed.responseBody,
+      metadata: parsed.metadata,
     },
     { cause: e },
   ).toObject()
@@ -818,6 +865,7 @@ export function fromError(
         { cause: e },
       ).toObject()
     case e instanceof ProviderError.HeaderTimeoutError:
+    case e instanceof ProviderError.StreamIdleTimeoutError:
       return new APIError(
         {
           message: e.message,
@@ -830,6 +878,21 @@ export function fromError(
         { cause: e },
       ).toObject()
     case e instanceof ProviderError.ResponseStreamError:
+      if (APICallError.isInstance(e.cause)) return fromAPICallError(e.cause, ctx)
+      if (e.statusCode !== undefined) {
+        return fromAPICallError(
+          new APICallError({
+            message: e.message,
+            url: "",
+            requestBodyValues: {},
+            statusCode: e.statusCode,
+            responseHeaders: e.responseHeaders ?? {},
+            responseBody: e.responseBody,
+            isRetryable: e.isRetryable ?? e.statusCode >= 500,
+          }),
+          ctx,
+        )
+      }
       const streamError = fromStreamError(e)
       if (streamError) return streamError
       return new APIError(
@@ -843,31 +906,7 @@ export function fromError(
         { cause: e },
       ).toObject()
     case APICallError.isInstance(e):
-      const parsed = ProviderError.parseAPICallError({
-        providerID: ctx.providerID,
-        error: e,
-      })
-      if (parsed.type === "context_overflow") {
-        return new ContextOverflowError(
-          {
-            message: parsed.message,
-            responseBody: parsed.responseBody,
-          },
-          { cause: e },
-        ).toObject()
-      }
-
-      return new APIError(
-        {
-          message: parsed.message,
-          statusCode: parsed.statusCode,
-          isRetryable: parsed.isRetryable,
-          responseHeaders: parsed.responseHeaders,
-          responseBody: parsed.responseBody,
-          metadata: parsed.metadata,
-        },
-        { cause: e },
-      ).toObject()
+      return fromAPICallError(e, ctx)
     default:
       try {
         const streamError = fromStreamError(e)
@@ -876,6 +915,35 @@ export function fromError(
       if (e instanceof Error) return new NamedError.Unknown({ message: errorMessage(e) }, { cause: e }).toObject()
       return new NamedError.Unknown({ message: JSON.stringify(e) }, { cause: e }).toObject()
   }
+}
+
+/**
+ * Caps each tool part's inline output at `budget` characters (transport-size
+ * control for mobile transcripts; see MessagesQuery.partBudget). Truncation is
+ * marked on the part's metadata (`outputTruncated`, `outputLength`) so a
+ * client can offer "show full output" and re-fetch the message uncapped.
+ * Pure: parts are copied, never mutated - the same hydrated objects may be
+ * serving an uncapped request concurrently.
+ */
+export function truncateToolOutputs(items: readonly WithParts[], budget: number): WithParts[] {
+  return items.map((item) => {
+    let changed = false
+    const parts = item.parts.map((part): Part => {
+      if (part.type !== "tool" || part.state.status !== "completed") return part
+      const output = part.state.output
+      if (output.length <= budget) return part
+      changed = true
+      return {
+        ...part,
+        state: {
+          ...part.state,
+          output: `${output.slice(0, budget)}\n[... output truncated: ${output.length} chars total; re-fetch without partBudget for the rest]`,
+          metadata: { ...part.state.metadata, outputTruncated: true, outputLength: output.length },
+        },
+      }
+    })
+    return changed ? { ...item, parts } : item
+  })
 }
 
 export * as MessageV2 from "./message-v2"

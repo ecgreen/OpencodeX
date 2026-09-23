@@ -79,8 +79,12 @@ describe("GUI live session projection", () => {
     })
     expect(globalEventAction(event("session.deleted", { sessionID: "ses_gone" }))).toEqual({ type: "snapshot" })
     expect(isCapabilityRefreshEvent(event("lsp.updated", {}))).toBe(true)
+    expect(isCapabilityRefreshEvent(event("models-dev.refreshed", {}))).toBe(true)
+    expect(isCapabilityRefreshEvent(event("provider.auth.changed", {}))).toBe(true)
     expect(globalEventAction(event("file.watcher.updated", { file: "src/app.tsx" }))).toEqual({ type: "ignore" })
     expect(globalEventAction(event("plugin.added", {}))).toEqual({ type: "refresh", root: false })
+    expect(globalEventAction(event("models-dev.refreshed", {}))).toEqual({ type: "refresh", root: false })
+    expect(globalEventAction(event("provider.auth.changed", {}))).toEqual({ type: "refresh", root: false })
     expect(globalEventAction(event("server.instance.disposed", {}))).toEqual({ type: "refresh", root: true })
   })
 
@@ -115,9 +119,9 @@ describe("GUI live session projection", () => {
     const diffs = [] as SessionData["diffs"]
     const current = sessionData([{ ...bundle("msg_reload", 1), parts }], { todos, diffs })
 
-    expect(
-      mergeLiveSessionData(current, sessionData([{ ...bundle("msg_reload", 1), parts }], { todos, diffs })),
-    ).toBe(current)
+    expect(mergeLiveSessionData(current, sessionData([{ ...bundle("msg_reload", 1), parts }], { todos, diffs }))).toBe(
+      current,
+    )
   })
 
   test("preserves older loaded messages while replacing covered parts", () => {

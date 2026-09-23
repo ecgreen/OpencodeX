@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import fs from "fs/promises"
 import path from "path"
 import { Cause, Effect, Exit, Layer } from "effect"
 import { GlobTool } from "../../src/tool/glob"
@@ -34,6 +35,7 @@ const toolLayer = (flags: Partial<RuntimeFlags.Info> = {}) =>
     Truncate.defaultLayer,
     Agent.defaultLayer,
     Git.defaultLayer,
+    Config.defaultLayer,
     referenceLayer(flags),
   )
 
@@ -119,6 +121,38 @@ describe("tool.glob", () => {
     }),
   )
 
+  it.instance(
+    "returns partial results with a truncation notice when the search runs past its bound",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        yield* Effect.promise(() => Bun.write(path.join(test.directory, "a.ts"), "export const a = 1\n"))
+        const info = yield* GlobTool
+        const glob = yield* info.init()
+        const result = yield* glob.execute({ pattern: "*.ts", path: test.directory }, ctx)
+        expect(result.metadata.timedOut).toBe(true)
+        expect(result.output).toContain("Search stopped after")
+        expect(result.output).toContain("narrow the path or pattern")
+      }),
+    { config: { experimental: { search_timeout: 1 } } },
+  )
+
+  it.instance(
+    "leaves a search that finishes inside its bound unannotated",
+    () =>
+      Effect.gen(function* () {
+        const test = yield* TestInstance
+        yield* Effect.promise(() => Bun.write(path.join(test.directory, "a.ts"), "export const a = 1\n"))
+        const info = yield* GlobTool
+        const glob = yield* info.init()
+        const result = yield* glob.execute({ pattern: "*.ts", path: test.directory }, ctx)
+        expect(result.metadata.timedOut).toBe(false)
+        expect(result.metadata.count).toBe(1)
+        expect(result.output).not.toContain("Search stopped after")
+      }),
+    { config: { experimental: { search_timeout: 60_000 } } },
+  )
+
   it.instance("rejects exact file paths", () =>
     Effect.gen(function* () {
       const test = yield* TestInstance
@@ -139,6 +173,22 @@ describe("tool.glob", () => {
       if (Exit.isFailure(exit)) {
         const err = Cause.squash(exit.cause)
         expect(err instanceof Error ? err.message : String(err)).toContain("glob path must be a directory")
+      }
+    }),
+  )
+
+  it.instance("rejects filesystem roots and their symlink aliases", () =>
+    Effect.gen(function* () {
+      if (process.platform === "win32") return
+      const test = yield* TestInstance
+      const alias = path.join(test.directory, "root")
+      yield* Effect.promise(() => fs.symlink("/", alias, "dir"))
+      const info = yield* GlobTool
+      const glob = yield* info.init()
+      for (const search of ["/", alias]) {
+        const exit = yield* glob.execute({ pattern: "*", path: search }, ctx).pipe(Effect.exit)
+        expect(Exit.isFailure(exit)).toBe(true)
+        if (Exit.isFailure(exit)) expect(String(Cause.squash(exit.cause))).toContain("must be narrower")
       }
     }),
   )

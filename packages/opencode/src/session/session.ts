@@ -34,16 +34,20 @@ import { ProjectV2 } from "@opencode-ai/core/project"
 import { WorkspaceV2 } from "@opencode-ai/core/workspace"
 import { SessionID, MessageID, PartID } from "./schema"
 import {
+  DELEGATION_DELIVERY_CLAIM_GRACE,
   delegationRecord,
+  withDelegationFailure,
   withDelegationRecord,
   withoutDelegationRecord,
   type DelegationRecord,
+  type DelegationFailure,
 } from "./delegation-outcome"
+import { Identifier } from "@/id/id"
 
 import type { Provider } from "@/provider/provider"
 import { Permission } from "@/permission"
 import { Global } from "@opencode-ai/core/global"
-import { Duration, Effect, Layer, Option, Context, Schedule, Schema, Types } from "effect"
+import { Effect, Layer, Option, Context, Schema, Types } from "effect"
 import { AbsolutePath, NonNegativeInt, optionalOmitUndefined } from "@opencode-ai/core/schema"
 import { RuntimeFlags } from "@/effect/runtime-flags"
 import { ProviderV2 } from "@opencode-ai/core/provider"
@@ -321,11 +325,6 @@ export type GlobalListInput = {
   archived?: boolean
 }
 
-const CreatedEventSchema = Schema.Struct({
-  sessionID: SessionID,
-  info: Info,
-})
-
 const UpdatedTime = Schema.Struct({
   created: Schema.optional(Schema.NullOr(NonNegativeInt)),
   updated: Schema.optional(Schema.NullOr(NonNegativeInt)),
@@ -352,11 +351,6 @@ const UpdatedInfo = Schema.Struct({
   time: Schema.optional(UpdatedTime),
   permission: Schema.optional(Schema.NullOr(Permission.Ruleset)),
   revert: Schema.optional(Schema.NullOr(Revert)),
-})
-
-const UpdatedEventSchema = Schema.Struct({
-  sessionID: SessionID,
-  info: UpdatedInfo,
 })
 
 export const Event = {
@@ -506,8 +500,18 @@ export interface Interface {
     sessionID: SessionID
     runID: string
     outcome: "delivered" | "failed"
+    claimToken?: string
     at?: number
   }) => Effect.Effect<boolean>
+  /** Claims one pending report delivery before its idempotent notification write. */
+  readonly claimDelegationDelivery: (input: {
+    sessionID: SessionID
+    runID: string
+    at?: number
+    token?: string
+  }) => Effect.Effect<string | undefined>
+  /** Persists parent-owned failure evidence before a transient status transition. */
+  readonly recordDelegationFailure: (input: { sessionID: SessionID; failure: DelegationFailure }) => Effect.Effect<boolean>
   readonly setPermission: (input: { sessionID: SessionID; permission: Permission.Ruleset }) => Effect.Effect<void>
   readonly setRevert: (input: {
     sessionID: SessionID
@@ -527,6 +531,7 @@ export interface Interface {
     messageID: MessageID
   }) => Effect.Effect<SessionLegacy.WithParts[]>
   readonly children: (parentID: SessionID) => Effect.Effect<Info[]>
+  readonly childrenByParents: (parentIDs: readonly SessionID[]) => Effect.Effect<Map<SessionID, Info[]>>
   readonly remove: (sessionID: SessionID) => Effect.Effect<void, NotFound>
   readonly updateMessage: <T extends SessionLegacy.Info>(msg: T) => Effect.Effect<T>
   readonly removeMessage: (input: { sessionID: SessionID; messageID: MessageID }) => Effect.Effect<MessageID>
@@ -540,10 +545,14 @@ export interface Interface {
    * `transient` publishes the revision to live subscribers without journaling
    * it. Use it for in-flight progress only - terminal state must stay durable.
    */
-  readonly updatePart: <T extends SessionLegacy.Part>(
-    part: T,
-    options?: { transient?: boolean },
-  ) => Effect.Effect<T>
+  readonly updatePart: <T extends SessionLegacy.Part>(part: T, options?: { transient?: boolean }) => Effect.Effect<T>
+  /** Atomically replaces an in-flight tool part, never a provider terminal state. */
+  readonly updatePartIfPendingOrRunning: (input: {
+    sessionID: SessionID
+    messageID: MessageID
+    partID: PartID
+    update: (part: SessionLegacy.ToolPart) => SessionLegacy.ToolPart
+  }) => Effect.Effect<"updated" | "terminal" | "missing">
   readonly updatePartDelta: (input: {
     sessionID: SessionID
     messageID: MessageID
@@ -672,7 +681,7 @@ export const layer: Layer.Layer<
               eq(SessionTable.title, "New session"),
               like(SessionTable.title, `${parentTitlePrefix}%`),
               like(SessionTable.title, `${childTitlePrefix}%`),
-            )!,
+            ),
           ),
         )
         .all()
@@ -794,6 +803,25 @@ export const layer: Layer.Layer<
       return rows.map(fromRow)
     })
 
+    const childrenByParents = Effect.fn("Session.childrenByParents")(function* (parentIDs: readonly SessionID[]) {
+      const ids = [...new Set(parentIDs)]
+      if (ids.length === 0) return new Map<SessionID, Info[]>()
+      const rows = yield* db
+        .select()
+        .from(SessionTable)
+        .where(inArray(SessionTable.parent_id, ids))
+        .all()
+        .pipe(Effect.orDie)
+      return rows.reduce((result, row) => {
+        if (!row.parent_id) return result
+        const parentID = SessionID.make(row.parent_id)
+        const children = result.get(parentID) ?? []
+        children.push(fromRow(row))
+        result.set(parentID, children)
+        return result
+      }, new Map<SessionID, Info[]>())
+    })
+
     const remove: Interface["remove"] = Effect.fnUntraced(function* (sessionID: SessionID) {
       const session = yield* get(sessionID)
       // `remove` needs to work in all cases, such as broken sessions that
@@ -804,6 +832,19 @@ export const layer: Layer.Layer<
       )
 
       if (hasInstance) yield* cancelBackgroundJobs(background, sessionID)
+      // A deleted session's Claude channel owns a live CLI child that nothing
+      // will ever prompt again; without this it survives to the idle sweep.
+      //
+      // Imported lazily on purpose. A static edge from the session domain to
+      // the Claude transport drags the transport, the channel registry, the
+      // delegate surface and zod into the module graph of everything that
+      // touches sessions - which is most of the codebase and most of the test
+      // suite. (The tidier shape is for the driver to subscribe to the
+      // Event.Deleted published below, which would remove the direction
+      // entirely; that needs a registration point this module does not own.)
+      yield* Effect.promise(() =>
+        import("@/opencodex/claude-transport").then((transport) => transport.closePersistentChannel(sessionID)),
+      ).pipe(Effect.ignore)
       const kids = yield* children(sessionID)
       for (const child of kids) yield* remove(child.id)
 
@@ -837,14 +878,63 @@ export const layer: Layer.Layer<
         // revision is unobservable. Same shape as `message.part.delta`, which
         // has always been broadcast-only.
         if (options?.transient) {
-          yield* events.broadcast(
-            yield* events.payload(SessionLegacy.Event.PartUpdated, data, { location }),
-          )
+          yield* events.broadcast(yield* events.payload(SessionLegacy.Event.PartUpdated, data, { location }))
           return part
         }
         yield* events.publish(SessionLegacy.Event.PartUpdated, data, { location })
         return part
       }).pipe(Effect.withSpan("Session.updatePart"))
+
+    const updatePartIfPendingOrRunning: Interface["updatePartIfPendingOrRunning"] = Effect.fn(
+      "Session.updatePartIfPendingOrRunning",
+    )(function* (input) {
+      return yield* events
+        .barrier(
+          Effect.gen(function* () {
+            const result = yield* db.transaction(
+              () =>
+                Effect.gen(function* () {
+                  const row = yield* db
+                    .select()
+                    .from(PartTable)
+                    .where(
+                      and(
+                        eq(PartTable.session_id, input.sessionID),
+                        eq(PartTable.message_id, input.messageID),
+                        eq(PartTable.id, input.partID),
+                      ),
+                    )
+                    .get()
+                    .pipe(Effect.orDie)
+                  if (!row) return { status: "missing" as const }
+                  const current = {
+                    ...row.data,
+                    id: row.id,
+                    sessionID: row.session_id,
+                    messageID: row.message_id,
+                  } as SessionLegacy.Part
+                  if (
+                    current.type !== "tool" ||
+                    (current.state.status !== "pending" && current.state.status !== "running")
+                  )
+                    return { status: "terminal" as const }
+                  const session = yield* get(input.sessionID)
+                  const event = yield* events.commit(
+                    SessionLegacy.Event.PartUpdated,
+                    { sessionID: input.sessionID, part: structuredClone(input.update(current)), time: Date.now() },
+                    { location: eventLocation(session) },
+                  )
+                  return { status: "updated" as const, event }
+                }),
+              { behavior: "immediate" },
+            )
+            if (result.status !== "updated") return result.status
+            yield* events.broadcast(result.event)
+            return result.status
+          }),
+        )
+        .pipe(Effect.orDie)
+    })
 
     const getPart: Interface["getPart"] = Effect.fn("Session.getPart")(function* (input) {
       const row = yield* db
@@ -1043,21 +1133,73 @@ export const layer: Layer.Layer<
       sessionID: SessionID
       runID: string
       outcome: "delivered" | "failed"
+      claimToken?: string
       at?: number
     }) {
       return yield* mutate(input.sessionID, (current) => {
         const stored = delegationRecord(current.metadata)
         if (!stored || stored.runID !== input.runID) return undefined
+        if (stored.deliveryOutcome === "delivering" && stored.deliveryClaimToken !== input.claimToken) return undefined
+        // Delivery is an edge, not a level: replaying completion after a
+        // restart cannot produce a second durable delivery for this run.
+        if (stored.deliveryOutcome === "delivered") return undefined
         return {
           ...current,
           metadata: withDelegationRecord(current.metadata, {
             ...stored,
             deliveryOutcome: input.outcome,
+            deliveryClaimedAt: undefined,
+            deliveryClaimToken: undefined,
             ...(input.outcome === "delivered" ? { deliveredAt: input.at ?? Date.now() } : {}),
           }),
           time: { ...current.time, updated: Date.now() },
         }
       }).pipe(Effect.orDie)
+    })
+
+    const claimDelegationDelivery = Effect.fn("Session.claimDelegationDelivery")(function* (input: {
+      sessionID: SessionID
+      runID: string
+      at?: number
+      token?: string
+    }) {
+      const token = input.token ?? Identifier.ascending("run")
+      return yield* mutate(input.sessionID, (current) => {
+        const stored = delegationRecord(current.metadata)
+        if (!stored || stored.runID !== input.runID) return undefined
+        const at = input.at ?? Date.now()
+        if (stored.deliveryOutcome === "delivered") return undefined
+        if (
+          stored.deliveryOutcome === "delivering" &&
+          stored.deliveryClaimedAt !== undefined &&
+          at - stored.deliveryClaimedAt < DELEGATION_DELIVERY_CLAIM_GRACE
+        )
+          return undefined
+        return {
+          ...current,
+          metadata: withDelegationRecord(current.metadata, {
+            ...stored,
+            deliveryOutcome: "delivering",
+            deliveryClaimedAt: at,
+            deliveryClaimToken: token,
+          }),
+          time: { ...current.time, updated: Date.now() },
+        }
+      }).pipe(
+        Effect.map((claimed) => (claimed ? token : undefined)),
+        Effect.orDie,
+      )
+    })
+
+    const recordDelegationFailure = Effect.fn("Session.recordDelegationFailure")(function* (input: {
+      sessionID: SessionID
+      failure: DelegationFailure
+    }) {
+      return yield* mutate(input.sessionID, (current) => ({
+        ...current,
+        metadata: withDelegationFailure(current.metadata, input.failure),
+        time: { ...current.time, updated: Date.now() },
+      })).pipe(Effect.orDie)
     })
 
     const setPermission = Effect.fn("Session.setPermission")(function* (input: {
@@ -1215,6 +1357,8 @@ export const layer: Layer.Layer<
       setMetadata,
       stampDelegation,
       stampDelegationDelivery,
+      claimDelegationDelivery,
+      recordDelegationFailure,
       setPermission,
       setRevert,
       clearRevert,
@@ -1224,11 +1368,13 @@ export const layer: Layer.Layer<
       messages,
       messageWithChildren,
       children,
+      childrenByParents,
       remove,
       updateMessage,
       removeMessage,
       removePart,
       updatePart,
+      updatePartIfPendingOrRunning,
       getPart,
       updatePartDelta,
       findMessage,
@@ -1279,7 +1425,7 @@ function listByProject(
 
       conditions.push(
         input.directory
-          ? or(...conds, and(isNull(SessionTable.path), eq(SessionTable.directory, input.directory))!)!
+          ? or(...conds, and(isNull(SessionTable.path), eq(SessionTable.directory, input.directory)))!
           : or(...conds)!,
       )
     }

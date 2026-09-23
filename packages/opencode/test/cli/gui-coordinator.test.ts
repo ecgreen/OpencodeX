@@ -228,7 +228,7 @@ describe("GUI coordinator direct entry", () => {
               "10 seconds",
             ),
           ).toBe(1)
-          expect(yield* Effect.promise(() => child.stderr)).toContain("is alive but unhealthy; refusing to replace it")
+          expect(yield* Effect.promise(() => child.stderr)).toContain("did not answer its health")
           expect(yield* readManifest(fixture)).toMatchObject({ pid: process.pid, token })
           yield* Effect.promise(() => fs.rm(fixture.manifest, { force: true }))
         }),
@@ -477,11 +477,12 @@ function normalizeDirectory(directory: string) {
  */
 function realDirectory(directory: string) {
   const resolved = path.resolve(directory)
-  if (process.platform !== "win32") return resolved
+  if (process.platform !== "win32" && process.platform !== "darwin") return resolved
   try {
-    return realpathSync.native(resolved).toLowerCase()
+    const real = realpathSync.native(resolved)
+    return process.platform === "win32" ? real.toLowerCase() : real
   } catch {
-    return resolved.toLowerCase()
+    return process.platform === "win32" ? resolved.toLowerCase() : resolved
   }
 }
 

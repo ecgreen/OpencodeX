@@ -107,6 +107,7 @@ export type Row = Match["data"]
 export interface SearchResult {
   items: Item[]
   partial: boolean
+  truncated: boolean
 }
 
 export interface FilesInput {
@@ -126,6 +127,8 @@ export interface SearchInput {
   follow?: boolean
   file?: string[]
   signal?: AbortSignal
+  /** Called as each match is parsed, so an aborted search can still report what it found. */
+  onItem?: (item: Item) => void
 }
 
 export interface TreeInput {
@@ -215,7 +218,6 @@ function searchArgs(input: SearchInput) {
   if (input.glob) {
     for (const glob of input.glob) args.push(`--glob=${glob}`)
   }
-  if (input.limit) args.push(`--max-count=${input.limit}`)
   args.push("--", input.pattern, ...(input.file ?? ["."]))
   return args
 }
@@ -393,6 +395,8 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | ChildPro
                   Stream.mapEffect(parse),
                   Stream.filter((item): item is Match => item.type === "match"),
                   Stream.map((item) => row(item.data)),
+                  Stream.take((input.limit ?? Number.MAX_SAFE_INTEGER) + 1),
+                  Stream.tap((item) => Effect.sync(() => input.onItem?.(item))),
                   Stream.runCollect,
                   Effect.map((chunk) => [...chunk]),
                 ),
@@ -407,8 +411,9 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service | ChildPro
             }
 
             return {
-              items: code === 1 ? [] : items,
+              items: code === 1 ? [] : items.slice(0, input.limit ?? items.length),
               partial: code === 2,
+              truncated: input.limit !== undefined && items.length > input.limit,
             }
           }),
         )
